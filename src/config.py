@@ -1,0 +1,94 @@
+"""Centralized configuration loader for the auto-vid-gen pipeline."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def _parse_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable runtime settings loaded from environment variables."""
+
+    # Paths
+    base_dir: Path = BASE_DIR
+    data_dir: Path = BASE_DIR / "data"
+    logs_dir: Path = BASE_DIR / "logs"
+    output_dir: Path = BASE_DIR / "output"
+    tmp_dir: Path = BASE_DIR / "tmp"
+    db_path: Path = BASE_DIR / "data" / "history.db"
+
+    # Scheduling & Channel
+    niche: str = os.getenv("CHANNEL_NICHE", "computer engineering explainers")
+    language: str = os.getenv("CHANNEL_LANGUAGE", "Global English")
+    schedule_time: str = os.getenv("SCHEDULE_TIME", "08:00")
+    target_duration_sec: int = int(os.getenv("TARGET_DURATION_SEC", "60"))
+    scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
+    cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)
+
+    # Ollama (Local LLM)
+    ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+    ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "180"))
+
+    # Audio & Subtitles
+    tts_engine: str = os.getenv("TTS_ENGINE", "kokoro").strip().lower()
+    kokoro_lang_code: str = os.getenv("KOKORO_LANG_CODE", "a")
+    kokoro_voice: str = os.getenv("KOKORO_VOICE", "af_heart")
+    piper_bin: str = os.getenv("PIPER_BIN", "piper")
+    piper_model_path: str = os.getenv("PIPER_MODEL_PATH", "")
+    whisper_model_size: str = os.getenv("WHISPER_MODEL_SIZE", "base")
+    whisper_compute_type: str = os.getenv("WHISPER_COMPUTE_TYPE", "auto")
+
+    renderer: str = os.getenv("RENDERER", "windows" if os.name == "nt" else "diffusion")
+
+    # Visual Generation
+    visual_mode: str = os.getenv("VISUAL_MODE", "keyframe").strip().lower()
+    image_model_id: str = os.getenv("IMAGE_MODEL_ID", "black-forest-labs/FLUX.1-schnell")
+    video_model_id: str = os.getenv("VIDEO_MODEL_ID", "THUDM/CogVideoX-2b")
+    enable_4bit_quant: bool = _parse_bool(os.getenv("ENABLE_4BIT_QUANT"), True)
+    enable_cpu_offload: bool = _parse_bool(os.getenv("ENABLE_CPU_OFFLOAD"), True)
+    image_width: int = int(os.getenv("IMAGE_WIDTH", "576"))
+    image_height: int = int(os.getenv("IMAGE_HEIGHT", "1024"))
+    image_steps: int = int(os.getenv("IMAGE_STEPS", "4"))
+    video_fps: int = int(os.getenv("VIDEO_FPS", "30"))
+    output_width: int = int(os.getenv("OUTPUT_WIDTH", "1080"))
+    output_height: int = int(os.getenv("OUTPUT_HEIGHT", "1920"))
+    hf_token: str | None = os.getenv("HF_TOKEN") or None
+
+    # Publishing
+    enable_youtube_upload: bool = _parse_bool(os.getenv("ENABLE_YOUTUBE_UPLOAD"), False)
+    youtube_client_id: str = os.getenv("YOUTUBE_CLIENT_ID", "")
+    youtube_client_secret: str = os.getenv("YOUTUBE_CLIENT_SECRET", "")
+    youtube_refresh_token: str = os.getenv("YOUTUBE_REFRESH_TOKEN", "")
+    youtube_privacy_status: str = os.getenv("YOUTUBE_PRIVACY_STATUS", "private")
+
+    enable_instagram_upload: bool = _parse_bool(os.getenv("ENABLE_INSTAGRAM_UPLOAD"), False)
+    instagram_user_id: str = os.getenv("INSTAGRAM_USER_ID", "")
+    instagram_access_token: str = os.getenv("INSTAGRAM_ACCESS_TOKEN", "")
+    instagram_public_base_url: str = os.getenv("INSTAGRAM_PUBLIC_BASE_URL", "").rstrip("/")
+
+    def ensure_directories(self) -> None:
+        """Create required runtime directories if they do not exist."""
+        for directory in (self.data_dir, self.logs_dir, self.output_dir, self.tmp_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+def get_settings() -> Settings:
+    """Load settings and guarantee runtime directories exist."""
+    settings = Settings()
+    settings.ensure_directories()
+    return settings

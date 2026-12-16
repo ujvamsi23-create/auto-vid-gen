@@ -1,0 +1,242 @@
+"""Local LLM ideation and script generation using Ollama + SQLite deduplication."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any
+
+import requests
+
+from src.config import Settings
+from src.db import HistoryDB, normalize_topic
+
+
+SYSTEM_PROMPT = """Write original vertical videos for a curious general audience.
+Use concrete examples. Avoid imitation, copyrighted characters, invented quotes, claims of personal experience and fake sources.
+Output ONLY valid JSON matching the exact schema requested, with no markdown fences or commentary."""
+
+
+def _example(index: int) -> str:
+    """Compute an illustrative result locally. Rotate subjects before varying inputs."""
+    cycle, kind = divmod(index, 10)
+    n = 8 + cycle % 8
+    return (
+        f"An unsigned {n} bit integer has {2**n} possible values, including zero.",
+        f"A raw square image with {n} pixels per side and three bytes per pixel occupies {n*n*3} bytes before headers or padding.",
+        f"A complete undirected network of {n} devices needs {n*(n-1)//2} links, one per pair.",
+        f"With equal cost accesses, {n} hits in 20 cache lookups give a hit rate of {n*5} percent.",
+        f"A file containing {n} million bytes takes {n} seconds to send at eight million bits per second without overhead.",
+        f"An uncompressed mono recording at 16000 samples per second and two bytes per sample needs {n*32000} bytes for {n} seconds without headers.",
+        f"A square {n} by {n} input with a three by three convolution, unit stride, no padding and unit dilation gives {n-2} positions per side.",
+        f"A circular buffer of {n} slots numbered from zero advances from slot {n-1} to slot 0 by taking the remainder after division by {n}.",
+        f"A stack receives the integers 1 through {n} in order. Two pops return {n} then {n-1}.",
+        f"A binary tree with {n} levels and every level filled has {2**n-1} nodes including the root.",
+    )[kind]
+
+
+def _shingles(text: str) -> set[tuple[str, ...]]:
+    words = normalize_topic(text).split()
+    return set(zip(words, words[1:], words[2:], words[3:]))
+
+
+def _reused_narration(db: HistoryDB, narration: str) -> bool:
+    candidate = _shingles(narration)
+    with db._connect() as conn:
+        for row in conn.execute("SELECT script_json FROM episodes ORDER BY id DESC LIMIT 200"):
+            previous = _shingles(json.loads(row[0]).get("narration", ""))
+            if previous and len(candidate & previous) >= 0.65 * min(len(candidate), len(previous)):
+                return True
+    return False
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Parse JSON cleanly even if the local LLM wraps output in markdown fences."""
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
+
+
+def _validate_package(pkg: dict[str, Any], expected_scenes: int, seconds: int = 60) -> None:
+    """Verify structural completeness and duration constraints."""
+    required_top = {"topic", "title", "description", "hashtags", "character_anchor", "narration", "scenes"}
+    if not isinstance(pkg, dict):
+        raise ValueError("Expected one JSON object")
+    missing = required_top - set(pkg.keys())
+    if missing:
+        raise ValueError(f"LLM output missing keys: {sorted(missing)}")
+
+    for key in required_top - {"scenes", "hashtags"}:
+        if not isinstance(pkg[key], str) or not normalize_topic(pkg[key]):
+            raise ValueError(f"Expected nonempty text in {key}")
+    if len(pkg["title"]) > 100 or len(pkg["description"]) > 1800:
+        raise ValueError("Shorten title or description")
+    tags = pkg["hashtags"]
+    if not isinstance(tags, list) or not 1 <= len(tags) <= 5 or not all(
+        isinstance(tag, str) and re.fullmatch(r"#\w{1,40}", tag) for tag in tags
+    ):
+        raise ValueError("Use one to five #hashtags without spaces")
+    scenes = pkg["scenes"]
+    if not isinstance(scenes, list) or len(scenes) != expected_scenes:
+        raise ValueError(f"Expected exactly {expected_scenes} scenes")
+
+    words = str(pkg["narration"]).split()
+    if not 1.5 * seconds <= len(words) <= 3 * seconds:
+        raise ValueError(f"Narration of {len(words)} words outside target length")
+    if len(_shingles(pkg["narration"])) < len(words) * 0.55:
+        raise ValueError("Repetitive narration")
+
+    total = 0.0
+    seen = set()
+    for idx, scene in enumerate(scenes, start=1):
+        if not isinstance(scene, dict):
+            raise ValueError(f"Expected an object for scene {idx}")
+        for key in ("scene_number", "duration_seconds", "visual_prompt", "motion_hint"):
+            if key not in scene:
+                raise ValueError(f"Scene {idx} missing key '{key}'")
+        if type(scene["scene_number"]) is not int or scene["scene_number"] != idx:
+            raise ValueError("Number scenes consecutively starting at 1")
+        for key in ("visual_prompt", "motion_hint"):
+            if not isinstance(scene[key], str) or not scene[key].strip():
+                raise ValueError(f"Missing scene {idx} {key}")
+        shot = normalize_topic(scene["visual_prompt"])
+        if not shot or shot in seen:
+            raise ValueError("Use a distinct shot in every scene")
+        seen.add(shot)
+        dur = scene["duration_seconds"]
+        if not isinstance(dur, (float, int)) or not 3.0 <= dur <= 10.0:
+            raise ValueError(f"Scene {idx} duration {dur}s outside safe 3-10s bounds")
+        total += dur
+    if abs(total - seconds) > 0.5:
+        raise ValueError(f"Scene durations must sum to {seconds} seconds")
+
+
+class ScriptGenerator:
+    """Generates unique topics, scripts, and visual shot lists via local Ollama."""
+
+    def __init__(self, settings: Settings, db: HistoryDB, logger: logging.Logger) -> None:
+        self.settings = settings
+        self.db = db
+        self.logger = logger
+
+    def _call_ollama(self, prompt: str) -> str:
+        url = f"{self.settings.ollama_base_url}/api/generate"
+        payload = {
+            "model": self.settings.ollama_model,
+            "system": SYSTEM_PROMPT,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            # Release Ollama VRAM immediately so TTS and Diffusers can load cleanly.
+            "keep_alive": 0,
+            "options": {
+                "temperature": 0.55,
+                "num_ctx": 8192,
+            },
+        }
+        if self.settings.ollama_model.lower().startswith("qwen3"):
+            payload["think"] = False
+        response = requests.post(url, json=payload, timeout=self.settings.ollama_timeout_sec)
+        response.raise_for_status()
+        data = response.json()
+        if "response" not in data:
+            raise RuntimeError(f"Unexpected Ollama response payload: {data}")
+        return data["response"]
+
+    def _build_prompt(self, avoid_topics: list[str], feedback: str = "") -> str:
+        avoid_block = "\n".join(f"- {t}" for t in avoid_topics[:30]) or "- None yet"
+        feedback_block = f"\nCorrection required from previous attempt: {feedback}\n" if feedback else ""
+        seconds = self.settings.target_duration_sec
+        per_scene = round(seconds / self.settings.scene_count, 2)
+        return f"""Create an original short-form video package.
+Niche: {self.settings.niche}
+Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
+Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
+Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open with a concrete question and resolve it by the end.
+Maintain strict visual consistency by defining a reusable "character_anchor" description and repeating it verbatim inside every scene's "visual_prompt".
+
+Do NOT repeat or closely resemble any of these previously covered topics:
+{avoid_block}
+{feedback_block}
+Return strict JSON with this exact structure:
+{{
+  "topic": "concise unique topic premise",
+  "title": "accurate title under 60 characters",
+  "description": "short summary mentioning AI animation",
+  "hashtags": ["#shorts", "#animation"],
+  "character_anchor": "brief recurring subject, lighting and art style",
+  "narration": "complete voiceover script without stage directions",
+  "scenes": [
+    {{
+      "scene_number": 1,
+      "duration_seconds": {per_scene},
+      "visual_prompt": "must contain character_anchor verbatim + vertical 9:16 composition + camera angle",
+      "motion_hint": "subtle single-subject or camera motion (e.g. slow push-in)"
+    }}
+  ]
+}}"""
+
+    def generate_unique_package(self, run_id: str, max_attempts: int = 4) -> dict[str, Any]:
+        """Generate, validate, deduplicate, and persist a new production package."""
+        recent_topics = self.db.get_recent_topics(limit=50)
+        with self.db._connect() as conn:
+            index = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
+        technical = re.search(r"comput|programming|software|coding|algorithm", self.settings.niche, re.I) and (
+            "english" in self.settings.language.lower() or self.settings.language.lower() == "en"
+        )
+        feedback = ""
+
+        for attempt in range(1, max_attempts + 1):
+            self.logger.info("Generating script via Ollama (%s), attempt %d/%d", self.settings.ollama_model, attempt, max_attempts)
+            prompt = self._build_prompt(recent_topics, feedback=feedback)
+            if technical:
+                example = _example(index)
+                prompt += (
+                    "\nExplain why this worked example gives its result. Include the following "
+                    "example in narration by writing [EXAMPLE] once where it should be spoken. "
+                    "Show intermediate reasoning through an original visual demonstration. "
+                    "Avoid unsupported claims and extra statistics.\n" + example
+                )
+            try:
+                raw_output = self._call_ollama(prompt)
+                package = _extract_json_object(raw_output)
+                if technical and isinstance(package, dict) and isinstance(package.get("narration"), str):
+                    package["narration"] = package["narration"].replace("[EXAMPLE]", example)
+                _validate_package(package, self.settings.scene_count, self.settings.target_duration_sec)
+                if technical:
+                    if package["narration"].count(example) != 1:
+                        raise ValueError("Use [EXAMPLE] exactly once in narration")
+                    package["worked_example"] = example
+            except Exception as exc:
+                self.logger.warning("Script generation/validation failed on attempt %d: %s", attempt, exc)
+                feedback = str(exc)
+                continue
+
+            topic = str(package["topic"]).strip()
+            if self.db.is_duplicate_topic(topic) or _reused_narration(self.db, package["narration"]):
+                index += 1
+                self.logger.warning("Topic '%s' matched historical duplicate; regenerating.", topic)
+                recent_topics.insert(0, topic)
+                feedback = f"Topic '{topic}' was already used. Invent a completely different premise."
+                continue
+
+            # Ensure character_anchor is injected if the LLM omitted it in any scene prompt.
+            anchor = str(package["character_anchor"]).strip()
+            for scene in package["scenes"]:
+                vp = str(scene["visual_prompt"]).strip()
+                if anchor and anchor.lower() not in vp.lower():
+                    scene["visual_prompt"] = f"{anchor}, {vp}"
+
+            self.db.reserve_episode(run_id, package)
+            self.logger.info("Reserved unique topic '%s' (%s)", topic, package["title"])
+            return package
+
+        raise RuntimeError(f"Failed to generate a valid, non-duplicate script after {max_attempts} attempts.")
