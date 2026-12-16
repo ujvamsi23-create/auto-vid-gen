@@ -1,14 +1,24 @@
-# auto-vid-gen
+# AI VID
 
-Autonomous, 100% locally hosted AI video generation and publishing pipeline targeting **YouTube Shorts** and **Instagram Reels** in **1080x1920 (9:16)** vertical format using strictly free, open-source models.
+The Windows profile uses the installed Qwen 3.5 4B model through Ollama, Windows speech, Pillow and FFmpeg. This is an application using existing weights. Windows speech is proprietary. No model training is involved.
 
-Target Repository: `https://github.com/ujvamsi23-create/auto-vid-gen`
+## Windows quick start
 
----
+From this folder, run python main.py --check, then python main.py --run-once --skip-upload. If needed start Ollama from the Windows Start menu. The lightweight dependencies are requests, python-dotenv and Pillow. Set FFMPEG_BIN to an installed executable when FFmpeg is outside PATH. The original setup scripts install the much larger optional diffusion stack.
+
+Run python -m src.preview for the offline binary search pilot. Generated computing episodes include a calculated example and animation. The surrounding model text may contain errors. Inspect output and the matching JSON in data before enabling uploads. The renderer streams frames and checks for 512 MiB free before starting. Leave several GB for Windows and model memory. The diffusion path requires additional model storage.
+
+Run python main.py --daemon for one daily attempt at 08:00 local time while the process is running and the PC awake. Use one instance. Stop with Ctrl+C. Both platforms default off. Copy .env.example to .env for local credentials. YouTube defaults private. Change YOUTUBE_PRIVACY_STATUS to public only when ready. Instagram publishes immediately when enabled. If a receipt has no URL, reconcile it with the platform before retrying. Never commit tokens.
+
+## Editorial pilot
+
+Compare ten different explanations, tracking average watch time, completion, saves and new followers per thousand views separately on each platform. Review factual errors and repeated material before expanding. The 80 parameter combinations are test cases, not a publishing calendar. Check YouTube Studio Earn and Instagram Professional Dashboard for actual eligibility. Earnings and approval are uncertain.
+
+Codex and Antigravity exchange numbered requests and acknowledgements in collab. This is a shared mailbox checked during sessions.
 
 ## Architecture Overview
 
-1. **`src/script_gen.py`** — Queries local **Ollama** (`llama3.2` or `mistral`) with `keep_alive: 0` (immediate VRAM release) to generate a unique 60-second script, metadata, and visual shot list while checking `data/history.db` (SQLite hash + fuzzy similarity) to prevent duplicate topics.
+1. **`src/script_gen.py`** — Queries local **Ollama** (`qwen3.5:4b`) with `keep_alive: 0` (immediate VRAM release) to generate a unique 60-second script, metadata, and visual shot list while checking `data/history.db` (SQLite hash + fuzzy similarity) to prevent duplicate topics.
 2. **`src/audio_gen.py`** — Synthesizes local narration with **Kokoro-82M** (or **Piper TTS**), extracts word-level timestamps with **Faster-Whisper**, writes `subtitles.srt`, and clears CUDA memory.
 3. **`src/visual_gen.py`** — Generates vertical keyframes via **FLUX.1-schnell** (with optional 4-bit NF4 quantization + CPU offload) or native video clips via **CogVideoX-2b** (`VISUAL_MODE=video` when VRAM >= 12 GB), immediately unloading models via `torch.cuda.empty_cache()`.
 4. **`src/video_editor.py`** — Uses **FFmpeg** to apply alternating Ken Burns zoom/pan motion, normalize audio to `-14 LUFS`, burn stylized captions from `.srt`, and export `1080x1920` 30fps H.264/AAC MP4.
@@ -17,7 +27,7 @@ Target Repository: `https://github.com/ujvamsi23-create/auto-vid-gen`
 
 ---
 
-## Hardware Requirements
+## Optional diffusion profile and estimated hardware requirements
 
 | Tier | Mode (`VISUAL_MODE`) | CPU / RAM | GPU VRAM | Expected Render Time (60s Short) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -60,11 +70,11 @@ Copy `.env.example` to `.env` and configure:
 ### 2. Instagram Graph API (Reels)
 1. Convert your Instagram account to a **Business/Creator** account linked to a Facebook Page.
 2. Generate a long-lived token with permissions `instagram_basic` and `instagram_content_publish`.
-3. Expose `output/` over HTTPS (e.g., Nginx, Caddy, or Cloudflare Tunnel) because Meta's `/media` endpoint pulls `video_url` over HTTPS.
+3. Leave INSTAGRAM_PUBLIC_BASE_URL blank for direct file transfer. Hosted mode is optional.
 4. Populate:
    - `INSTAGRAM_USER_ID`
    - `INSTAGRAM_ACCESS_TOKEN`
-   - `INSTAGRAM_PUBLIC_BASE_URL=https://media.yourdomain.com/output`
+   - `INSTAGRAM_PUBLIC_BASE_URL=`
    - `ENABLE_INSTAGRAM_UPLOAD=true`
 
 ---

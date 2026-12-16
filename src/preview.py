@@ -122,7 +122,8 @@ def draw_example(d, text, progress):
     digits = re.findall(r"\d+", text)
     if not digits:
         return False
-    n = int(digits[0])
+    n = int(digits[1] if text.startswith("A stack") else
+            digits[-1] if text.startswith("An uncompressed") else digits[0])
     if not 8 <= n <= 15:
         return False
     k = min(n, int(progress*n)+1)
@@ -155,6 +156,31 @@ def draw_example(d, text, progress):
                 if text.startswith("A square"):
                     active = 0<=i-pos//(n-2)<3 and 0<=j-pos%(n-2)<3
                 d.rectangle((x,y,x+size-4,y+size-4),fill=MINT if active else "#284352")
+    elif text.startswith(("A file", "An uncompressed", "A binary")):
+        if text.startswith("A binary"):
+            label = f"{k} levels   /   {2**k-1:,} nodes"
+        elif text.startswith("A file"):
+            label = f"{k} seconds   /   {k} MB sent"
+        else:
+            label = f"{k} seconds   /   {32000*k:,} bytes"
+        width = 840//n
+        for i in range(n):
+            x = 105+i*width
+            ratio = 2**(i+1-n) if text.startswith("A binary") else (i+1)/n
+            d.rectangle((x,1160-max(5,ratio*355),x+width-7,1160), fill=MINT if i<k else "#284352")
+    elif text.startswith("A circular"):
+        k = int(progress*(n+1))%n
+        label = f"Slot {k}   /   next {(k+1)%n}"
+        for i in range(n):
+            x,y = 530+350*math.sin(i*2*math.pi/n),990-185*math.cos(i*2*math.pi/n)
+            d.ellipse((x-37,y-37,x+37,y+37),fill=MINT if i==k else "#284352")
+            d.text((x,y),str(i),fill=BG if i==k else WHITE,font=font(32),anchor="mm")
+    elif text.startswith("A stack"):
+        k = min(n,int(progress*(n+2))+1)-int(progress >= n/(n+2))-int(progress >= (n+1)/(n+2))
+        label = f"Stack top   /   {k}"
+        for i in range(k):
+            y = 1190-i*400//n
+            d.rectangle((300,y-400//n+4,760,y),fill=MINT if i==k-1 else "#284352")
     else:
         return False
     d.text((530,710),label,fill=WHITE,font=font(46),anchor="mm")
@@ -222,3 +248,4 @@ def render(story, output):
 if __name__ == "__main__":
     story = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")) if len(sys.argv)>1 else SAMPLE
     print(render(story, "output/preview.mp4"))
+
