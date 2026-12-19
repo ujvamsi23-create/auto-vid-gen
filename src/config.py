@@ -42,7 +42,7 @@ class Settings:
     # Ollama (Local LLM)
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
-    ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "180"))
+    ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "360"))
 
     # Audio & Subtitles
     tts_engine: str = os.getenv("TTS_ENGINE", "kokoro").strip().lower()

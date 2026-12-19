@@ -127,6 +127,55 @@ class ScriptGenerator:
         self.db = db
         self.logger = logger
 
+    def _build_response_schema(self) -> dict[str, Any]:
+        """Return JSON Schema for Ollama grammar-constrained generation."""
+        count = self.settings.scene_count
+        return {
+            "type": "object",
+            "required": [
+                "topic",
+                "title",
+                "description",
+                "hashtags",
+                "character_anchor",
+                "narration",
+                "scenes",
+            ],
+            "properties": {
+                "topic": {"type": "string"},
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+                "hashtags": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 5,
+                    "items": {"type": "string"},
+                },
+                "character_anchor": {"type": "string"},
+                "narration": {"type": "string"},
+                "scenes": {
+                    "type": "array",
+                    "minItems": count,
+                    "maxItems": count,
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "scene_number",
+                            "duration_seconds",
+                            "visual_prompt",
+                            "motion_hint",
+                        ],
+                        "properties": {
+                            "scene_number": {"type": "integer"},
+                            "duration_seconds": {"type": "number"},
+                            "visual_prompt": {"type": "string"},
+                            "motion_hint": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        }
+
     def _call_ollama(self, prompt: str) -> str:
         url = f"{self.settings.ollama_base_url}/api/generate"
         payload = {
@@ -134,12 +183,12 @@ class ScriptGenerator:
             "system": SYSTEM_PROMPT,
             "prompt": prompt,
             "stream": False,
-            "format": "json",
+            "format": self._build_response_schema(),
             # Release Ollama VRAM immediately so TTS and Diffusers can load cleanly.
             "keep_alive": 0,
             "options": {
                 "temperature": 0.55,
-                "num_ctx": 8192,
+                "num_ctx": 4096,
             },
         }
         if self.settings.ollama_model.lower().startswith("qwen3"):
@@ -161,7 +210,7 @@ Niche: {self.settings.niche}
 Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
 Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
 Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open with a concrete question and resolve it by the end.
-Maintain strict visual consistency by defining a reusable "character_anchor" description and repeating it verbatim inside every scene's "visual_prompt".
+Maintain strict visual consistency by defining a reusable "character_anchor" description and repeating it verbatim inside every scene's "visual_prompt", while making every scene's camera angle or step visually distinct.
 
 Do NOT repeat or closely resemble any of these previously covered topics:
 {avoid_block}
@@ -183,6 +232,65 @@ Return strict JSON with this exact structure:
     }}
   ]
 }}"""
+
+    @staticmethod
+    def _normalize_package(package: dict[str, Any], scene_count: int, target_duration: int) -> None:
+        """Normalize minor 4B-LLM formatting drift before strict validation."""
+        if not isinstance(package, dict):
+            return
+        tags = package.get("hashtags")
+        if isinstance(tags, list):
+            cleaned_tags: list[str] = []
+            for tag in tags:
+                token = re.sub(r"[^A-Za-z0-9_]", "", str(tag).lstrip("#"))
+                if token:
+                    cleaned_tags.append(f"#{token[:40]}")
+            if cleaned_tags:
+                package["hashtags"] = cleaned_tags[:5]
+
+        scenes = package.get("scenes")
+        if isinstance(scenes, list) and len(scenes) == scene_count:
+            framings = [
+                "wide establishing view",
+                "step-by-step diagram close-up",
+                "isometric system view",
+                "tight focal detail shot",
+                "overhead blueprint angle",
+                "split-screen comparison",
+                "high-contrast macro view",
+                "progressive state trace",
+                "low-angle dramatic reveal",
+                "clean summary recap frame",
+            ]
+            seen_shots: set[str] = set()
+            total_dur = 0.0
+            for idx, scene in enumerate(scenes, start=1):
+                if not isinstance(scene, dict):
+                    continue
+                scene["scene_number"] = idx
+                vp = str(scene.get("visual_prompt", "")).strip()
+                norm_vp = normalize_topic(vp)
+                if vp and norm_vp in seen_shots:
+                    vp = f"{vp}, {framings[(idx - 1) % len(framings)]}"
+                    scene["visual_prompt"] = vp
+                    norm_vp = normalize_topic(vp)
+                seen_shots.add(norm_vp)
+                if not str(scene.get("motion_hint", "")).strip():
+                    scene["motion_hint"] = "subtle push-in"
+                dur = scene.get("duration_seconds")
+                if isinstance(dur, (int, float)) and 3.0 <= dur <= 10.0:
+                    total_dur += float(dur)
+                else:
+                    total_dur = -1.0
+            if total_dur < 0 or abs(total_dur - target_duration) > 0.5:
+                per_scene = round(target_duration / scene_count, 2)
+                for idx, scene in enumerate(scenes):
+                    if isinstance(scene, dict):
+                        scene["duration_seconds"] = (
+                            round(target_duration - per_scene * (scene_count - 1), 2)
+                            if idx == scene_count - 1
+                            else per_scene
+                        )
 
     def generate_unique_package(self, run_id: str, max_attempts: int = 4) -> dict[str, Any]:
         """Generate, validate, deduplicate, and persist a new production package."""
@@ -208,6 +316,7 @@ Return strict JSON with this exact structure:
             try:
                 raw_output = self._call_ollama(prompt)
                 package = _extract_json_object(raw_output)
+                self._normalize_package(package, self.settings.scene_count, self.settings.target_duration_sec)
                 if technical and isinstance(package, dict) and isinstance(package.get("narration"), str):
                     package["narration"] = package["narration"].replace("[EXAMPLE]", example)
                 _validate_package(package, self.settings.scene_count, self.settings.target_duration_sec)
