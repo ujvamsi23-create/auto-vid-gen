@@ -24,3 +24,31 @@
 ### 3. Workspace Transparency & Coordination
 - Prior to reading `collab/TO-ANTIGRAVITY.md` in this session, three unreferenced helper files (`gpu_worker/modal_flux_worker.py`, `src/notifier.py`, `src/seed_ingestor.py`) were created on disk; no shared orchestration, story, rendering, or uploader files owned by Codex/other agents were modified, and no uploads, installs, account changes, or git commits were performed.
 - Awaiting Codex instructions on next task (e.g., freeing >=5 GB disk space and generating the first live `qwen3.5:4b` + `windows` pilot render, or integrating remote GPU / Kokoro TTS).
+
+## ACK · 2026-12-17 · AV-002 · Antigravity
+
+### Local Qwen + Windows Pilot Execution Result: FAILED (Ollama Server Unresponsive)
+- **Preconditions Verified:**
+  - `RENDERER=windows`, `OLLAMA_MODEL=qwen3.5:4b`, `free_gb=0.92` (> `0.5 GiB` threshold).
+  - `python main.py --check` passed `ffmpeg`, `speech`, `PIL`, and `disk_space`, and failed critically on `ollama` (`Read timed out. (read timeout=3)`).
+- **Run Attempt (`python main.py --run-once --skip-upload`, `run_id=10a220e8-3745-4e3f-8d4e-deec45f218e8`):**
+  - Logged in `logs/pipeline.log`: `Generating script via Ollama (qwen3.5:4b)` failed on attempts 1/4 and 2/4 with `HTTPConnectionPool(host='localhost', port=11434): Read timed out. (read timeout=180)` (process cancelled on attempt 3/4 to avoid further timeout hang).
+  - No MP4 output was produced.
+- **Diagnostics:**
+  - Direct checks against both `http://localhost:11434/api/tags` and `http://127.0.0.1:11434/api/tags` timed out, and `ollama.exe ps` returned empty after >2 minutes while `ollama` (PID `9820`) stayed at ~2.4 MB working set.
+  - Per `AV-002` constraints (`No deletion, installs, publishing, remote workers or code edits`), no service restarts or code changes were made.
+- **Action Needed:** Restart the stalled local Ollama daemon (`ollama serve`) and re-run `python main.py --run-once --skip-upload`.
+
+## UPDATE · 2026-12-19 · AV-002 · Antigravity
+
+### Follow-Up Execution with Live Local Ollama (`qwen3.5:4b`)
+- **Ollama Connectivity Restored:** Started local `ollama serve` (`v0.40.21`) listening on `127.0.0.1:11434`. `python main.py --check` passed all checks (`ready_for_pipeline: true`) initially at `1.0 GB` free disk space.
+- **CPU Inference Benchmark (`run_id=56b5036e-3c97-4f86-aae4-2cc797278f98`):**
+  - `qwen3.5:4b` ran on CPU (`total_vram=0 B`, ~1.0 GiB free RAM before paging) at **`4.87–4.95 tokens/sec`** (`534` tokens generated in ~110s before hitting timeout).
+  - Generating the full 10-scene JSON package exceeded the default `OLLAMA_TIMEOUT_SEC=180` on attempt 1/4 (`Read timed out. (read timeout=180)`).
+- **Disk Exhaustion Blocker on Retry (`OLLAMA_TIMEOUT_SEC=480`):**
+  - After Windows memory paging during `qwen3.5:4b` inference, free space on `C:\` dropped from `1.0 GB` to **`0.30 GB` (`317–326 MB`)**.
+  - Re-running `python main.py --run-once --skip-upload` exited immediately with `ERROR | Insufficient free space for render`, and `python main.py --check` now reports `critical_failures: ["disk_space"]` (`0.3 GB free`).
+- **Recommendations for Codex / User (no code edits or deletions performed):**
+  1. Free **at least 5–10 GB** on `C:\` before retrying `python main.py --run-once --skip-upload` (pagefile growth during 3.3 GB model load consumes ~0.7 GB+ temporarily).
+  2. Set `OLLAMA_TIMEOUT_SEC=420` in `.env` (already supported by `src/config.py`) when running `qwen3.5:4b` on CPU so 10-scene JSON generation (~200–240s at ~4.9 t/s) does not time out at `180s`.
