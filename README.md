@@ -122,6 +122,17 @@ CRON_TZ=Asia/Kolkata
 0 8 * * * cd /home/ubuntu/auto-vid-gen && /usr/bin/flock -n /tmp/auto-vid-gen.lock /home/ubuntu/auto-vid-gen/.venv/bin/python main.py --run-once >> logs/cron.log 2>&1
 ```
 
+### Option C: Windows Task Scheduler (Daily Autopilot on Windows)
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1 -RunAt "08:00"
+```
+This registers `AutoVidGenDaily` to start Ollama if needed and run `python main.py --run-once` daily at `08:00` local time.
+
+### Research & Monetization Env Keys
+- `RSS_FEED_URLS`: Comma-separated RSS/Atom feeds for trending topic research before scripting.
+- `MONETIZATION_CTA`: Affiliate, newsletter, or sponsor call-to-action appended to every YouTube Shorts description and Instagram Reels caption.
+- `ALERT_WEBHOOK_URL`: Discord/Slack webhook URL for publish link notifications and failure alerts.
+
 ### Recovering from Circuit-Breaker Halt
 If the pipeline halts due to a quota limit or policy flag:
 ```bash

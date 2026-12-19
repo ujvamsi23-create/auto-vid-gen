@@ -73,8 +73,11 @@ class Uploader:
         raw_title = str(package["title"]).strip()
         title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:51]} #shorts"
         hashtags = " ".join(str(t) for t in package.get("hashtags", ["#shorts"]))
+        cta = str(getattr(self.settings, "monetization_cta", "") or "").strip()
+        cta_block = f"\n\n{cta}" if cta else ""
         description = (
-            f"{package['description'].strip()}\n\n"
+            f"{package['description'].strip()}"
+            f"{cta_block}\n\n"
             "Disclosure: Created with locally hosted AI animation & voice synthesis.\n\n"
             f"{hashtags}"
         )
@@ -120,7 +123,9 @@ class Uploader:
             raise ValueError("Check Instagram credentials and Graph version")
         graph = f"https://graph.facebook.com/{version}"
         auth = {"Authorization": f"Bearer {token}"}
-        caption = f"{package['title']}\nAI-generated visuals and narration.\n\n{package['description']}\n\n"
+        cta = str(getattr(self.settings, "monetization_cta", "") or "").strip()
+        cta_block = f"\n\n{cta}" if cta else ""
+        caption = f"{package['title']}\nAI-generated visuals and narration.\n\n{package['description']}{cta_block}\n\n"
         caption += " ".join(package.get("hashtags", [])[:5])
         fields = {"media_type": "REELS", "caption": caption[:2200], "share_to_feed": "true"}
         if hosted:

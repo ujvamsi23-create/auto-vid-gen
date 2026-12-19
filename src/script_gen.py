@@ -11,6 +11,7 @@ import requests
 
 from src.config import Settings
 from src.db import HistoryDB, normalize_topic
+from src.seed_ingestor import SeedIngestor
 
 
 SYSTEM_PROMPT = """Write original vertical videos for a curious general audience.
@@ -126,6 +127,7 @@ class ScriptGenerator:
         self.settings = settings
         self.db = db
         self.logger = logger
+        self.seed_ingestor = SeedIngestor(settings, logger)
 
     def _build_response_schema(self) -> dict[str, Any]:
         """Return JSON Schema for Ollama grammar-constrained generation."""
@@ -200,18 +202,30 @@ class ScriptGenerator:
             raise RuntimeError(f"Unexpected Ollama response payload: {data}")
         return data["response"]
 
-    def _build_prompt(self, avoid_topics: list[str], feedback: str = "") -> str:
+    def _build_prompt(
+        self,
+        avoid_topics: list[str],
+        inspiration_seeds: list[str] | None = None,
+        feedback: str = "",
+    ) -> str:
         avoid_block = "\n".join(f"- {t}" for t in avoid_topics[:30]) or "- None yet"
+        seeds_block = ""
+        if inspiration_seeds:
+            formatted_seeds = "\n".join(f"- {s}" for s in inspiration_seeds[:6])
+            seeds_block = (
+                "\nOptional trending research angles (use ONLY if relevant and original; never copy verbatim):\n"
+                f"{formatted_seeds}\n"
+            )
         feedback_block = f"\nCorrection required from previous attempt: {feedback}\n" if feedback else ""
         seconds = self.settings.target_duration_sec
         per_scene = round(seconds / self.settings.scene_count, 2)
-        return f"""Create an original short-form video package.
+        return f"""Create an original short-form video package engineered for high retention and watch-time completion.
 Niche: {self.settings.niche}
 Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
 Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
-Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open with a concrete question and resolve it by the end.
+Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
 Maintain strict visual consistency by defining a reusable "character_anchor" description and repeating it verbatim inside every scene's "visual_prompt", while making every scene's camera angle or step visually distinct.
-
+{seeds_block}
 Do NOT repeat or closely resemble any of these previously covered topics:
 {avoid_block}
 {feedback_block}
@@ -295,6 +309,7 @@ Return strict JSON with this exact structure:
     def generate_unique_package(self, run_id: str, max_attempts: int = 4) -> dict[str, Any]:
         """Generate, validate, deduplicate, and persist a new production package."""
         recent_topics = self.db.get_recent_topics(limit=50)
+        inspiration_seeds = self.seed_ingestor.fetch_inspiration_seeds(limit_per_feed=3)
         with self.db._connect() as conn:
             index = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
         technical = re.search(r"comput|programming|software|coding|algorithm", self.settings.niche, re.I) and (
@@ -304,7 +319,7 @@ Return strict JSON with this exact structure:
 
         for attempt in range(1, max_attempts + 1):
             self.logger.info("Generating script via Ollama (%s), attempt %d/%d", self.settings.ollama_model, attempt, max_attempts)
-            prompt = self._build_prompt(recent_topics, feedback=feedback)
+            prompt = self._build_prompt(recent_topics, inspiration_seeds=inspiration_seeds, feedback=feedback)
             if technical:
                 example = _example(index)
                 prompt += (

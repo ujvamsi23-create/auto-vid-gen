@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
+from src.notifier import Notifier
+from src.script_gen import ScriptGenerator
+from src.seed_ingestor import SeedIngestor
+from src.uploader import Uploader
 
 
 class TestHistoryAndValidation(unittest.TestCase):
-    """Verify topic deduplication, SQLite state persistence, and CLI helpers."""
+    """Verify topic deduplication, SQLite state persistence, research, and optimization helpers."""
 
     def test_topic_normalization_and_deduplication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,6 +74,85 @@ class TestHistoryAndValidation(unittest.TestCase):
             recent = db.get_recent_topics(limit=5)
             self.assertEqual(recent, ["Unique wormhole commuter train"])
             self.assertIsNotNone(json.dumps(recent))
+
+    def test_seed_ingestor_parses_rss_and_atom(self) -> None:
+        rss_xml = """<rss version="2.0"><channel><item>
+            <title>New Matrix Engine Cuts Inference Latency</title>
+            <description>4-bit kernels achieve 2x throughput on edge CPUs.</description>
+        </item></channel></rss>"""
+        seeds = SeedIngestor.parse_rss_xml(rss_xml, limit=3)
+        self.assertEqual(len(seeds), 1)
+        self.assertIn("New Matrix Engine Cuts Inference Latency", seeds[0])
+
+        atom_xml = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <title>Zero-Copy Ring Buffers Explained</title>
+            <summary>Lock-free queues for high-frequency telemetry.</summary>
+        </entry></feed>"""
+        atom_seeds = SeedIngestor.parse_rss_xml(atom_xml, limit=3)
+        self.assertEqual(len(atom_seeds), 1)
+        self.assertIn("Zero-Copy Ring Buffers Explained", atom_seeds[0])
+
+    def test_schema_and_scene_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(data_dir=Path(tmp), db_path=Path(tmp) / "h.db", scene_count=10, target_duration_sec=60)
+            gen = ScriptGenerator(settings, HistoryDB(settings.db_path), logging.getLogger(__name__))
+            schema = gen._build_response_schema()
+            self.assertEqual(schema["properties"]["scenes"]["minItems"], 10)
+            self.assertEqual(schema["properties"]["scenes"]["maxItems"], 10)
+
+            pkg = {
+                "hashtags": ["ai shorts", "#tech"],
+                "scenes": [
+                    {"scene_number": 99, "duration_seconds": 4, "visual_prompt": "Cube view", "motion_hint": ""}
+                    for _ in range(10)
+                ],
+            }
+            gen._normalize_package(pkg, scene_count=10, target_duration=60)
+            self.assertEqual([s["scene_number"] for s in pkg["scenes"]], list(range(1, 11)))
+            self.assertEqual(len({s["visual_prompt"] for s in pkg["scenes"]}), 10)
+            self.assertAlmostEqual(sum(s["duration_seconds"] for s in pkg["scenes"]), 60.0, places=2)
+            self.assertEqual(pkg["hashtags"], ["#aishorts", "#tech"])
+
+    @patch("src.notifier.requests.post")
+    def test_notifier_dispatches_webhook(self, mock_post: Mock) -> None:
+        settings = Settings(alert_webhook_url="https://hooks.example.test/abc")
+        notifier = Notifier(settings, logging.getLogger(__name__))
+        notifier.send("Published", "Short live", level="info", extra={"youtube_url": "https://yt.example/1"})
+        mock_post.assert_called_once()
+        body = mock_post.call_args.kwargs["json"]
+        self.assertIn("Published", body["text"])
+        self.assertIn("https://yt.example/1", body["content"])
+
+    @patch("src.uploader.requests.post")
+    @patch("src.uploader.requests.get")
+    def test_uploader_includes_monetization_cta_in_ig_caption(self, mock_get: Mock, mock_post: Mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "clip.mp4"
+            mp4.write_bytes(b"mp4data")
+            settings = SimpleNamespace(
+                enable_youtube_upload=False,
+                enable_instagram_upload=True,
+                instagram_user_id="12345",
+                instagram_access_token="tok",
+                instagram_public_base_url="",
+                monetization_cta="Join our newsletter -> https://example.com",
+                data_dir=Path(tmp),
+            )
+            mock_post.side_effect = [
+                Mock(**{"json.return_value": {"id": "1", "uri": "https://rupload.facebook.com/ig-api-upload/v25.0/1"}}),
+                Mock(**{"json.return_value": {"success": True}}),
+                Mock(**{"json.return_value": {"id": "99"}}),
+            ]
+            mock_get.side_effect = [
+                Mock(**{"json.return_value": {"status_code": "FINISHED"}}),
+                Mock(**{"json.return_value": {"permalink": "https://instagram.com/reel/99"}}),
+            ]
+            report = Uploader(settings, logging.getLogger(__name__)).publish_all(
+                mp4, {"title": "Test", "description": "Desc", "hashtags": ["#tech"]}
+            )
+            self.assertEqual(report.instagram_url, "https://instagram.com/reel/99")
+            caption_sent = mock_post.call_args_list[0].kwargs["data"]["caption"]
+            self.assertIn("Join our newsletter -> https://example.com", caption_sent)
 
 
 if __name__ == "__main__":

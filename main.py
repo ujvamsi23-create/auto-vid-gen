@@ -20,6 +20,7 @@ from src.config import Settings, get_settings
 from src.db import HistoryDB
 from src.healthcheck import run_preflight, summarize_preflight
 from src.logger import setup_logger
+from src.notifier import Notifier
 from src.script_gen import ScriptGenerator
 from src.uploader import Uploader
 
@@ -77,6 +78,7 @@ class PipelineRunner:
         self.db = HistoryDB(settings.db_path)
         self.script_gen = ScriptGenerator(settings, self.db, self.logger)
         self.uploader = Uploader(settings, self.logger)
+        self.notifier = Notifier(settings, self.logger)
 
     def _cleanup_workdir(self, work_dir: Path) -> None:
         if work_dir.exists() and self.settings.cleanup_tmp_on_success:
@@ -166,6 +168,12 @@ class PipelineRunner:
                     instagram_url=report.instagram_url,
                     error_message="; ".join(report.errors),
                 )
+                self.notifier.send(
+                    f"Pipeline {status}: {package.get('title', run_id)}",
+                    "; ".join(report.errors),
+                    level="error" if report.quota_or_policy_halt else "warning",
+                    extra={"youtube_url": report.youtube_url, "instagram_url": report.instagram_url},
+                )
                 return 1
 
             self.db.update_episode(
@@ -175,12 +183,19 @@ class PipelineRunner:
                 youtube_url=report.youtube_url,
                 instagram_url=report.instagram_url,
             )
+            self.notifier.send(
+                f"Published: {package.get('title', run_id)}",
+                f"Topic: {package.get('topic', '')}",
+                level="info",
+                extra={"youtube_url": report.youtube_url, "instagram_url": report.instagram_url},
+            )
             run_succeeded = True
             self.logger.info("=== Pipeline run_id=%s completed successfully ===", run_id)
             return 0
         except Exception as exc:
             self.logger.exception("Pipeline run_id=%s failed: %s", run_id, exc)
             self.db.update_episode(run_id, status="FAILED", error_message=str(exc))
+            self.notifier.send(f"Pipeline FAILED ({run_id})", str(exc), level="error")
             return 1
         finally:
             if run_succeeded:
