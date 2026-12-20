@@ -20,32 +20,40 @@ New-Item -ItemType Directory -Force -Path 'logs' | Out-Null
 `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 Add-Content -Path 'logs\scheduler.log' -Value "`n=== Scheduled trigger `$ts ==="
 
-`$ollamaUp = `$false
-try {
-    Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 3 | Out-Null
-    `$ollamaUp = `$true
-} catch {
-    `$ollamaUp = `$false
-}
+# Keep system awake (display may stay off) only while rendering/uploading
+Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name 'Win32Power' -Namespace 'AutoVidGen' -ErrorAction SilentlyContinue
+[void][AutoVidGen.Win32Power]::SetThreadExecutionState(0x80000001)
 
-if (-not `$ollamaUp) {
-    Get-Process | Where-Object { `$_.ProcessName -match '^ollama' } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
-    `$ollama = Join-Path `$env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
-    if (Test-Path `$ollama) {
-        Start-Process `$ollama -ArgumentList 'serve' -WindowStyle Hidden
-        for (`$i = 0; `$i -lt 10; `$i++) {
-            Start-Sleep -Seconds 2
-            try {
-                Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 | Out-Null
-                break
-            } catch {}
+try {
+    `$ollamaUp = `$false
+    try {
+        Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 3 | Out-Null
+        `$ollamaUp = `$true
+    } catch {
+        `$ollamaUp = `$false
+    }
+
+    if (-not `$ollamaUp) {
+        Get-Process | Where-Object { `$_.ProcessName -match '^ollama' } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+        `$ollama = Join-Path `$env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
+        if (Test-Path `$ollama) {
+            Start-Process `$ollama -ArgumentList 'serve' -WindowStyle Hidden
+            for (`$i = 0; `$i -lt 10; `$i++) {
+                Start-Sleep -Seconds 2
+                try {
+                    Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 | Out-Null
+                    break
+                } catch {}
+            }
         }
     }
-}
 
-& '$PythonExe' main.py --run-once *>> 'logs\scheduler.log'
-Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+    & '$PythonExe' main.py --run-once *>> 'logs\scheduler.log'
+    Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+} finally {
+    [void][AutoVidGen.Win32Power]::SetThreadExecutionState(0x80000000)
+}
 exit `$LASTEXITCODE
 "@
 Set-Content -Path $RunnerScript -Value $RunnerContent -Encoding UTF8
@@ -53,20 +61,24 @@ Set-Content -Path $RunnerScript -Value $RunnerContent -Encoding UTF8
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerScript`""
 if ($RunsPerDay -gt 1) {
     $IntervalMinutes = [Math]::Max(1, [int][Math]::Floor(1440 / $RunsPerDay))
-    $Trigger = New-ScheduledTaskTrigger -Once -At $RunAt -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
+    $ScheduleTrigger = New-ScheduledTaskTrigger -Once -At $RunAt -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
     $ScheduleDesc = "$RunsPerDay times/day (every $IntervalMinutes minutes, anchored at $RunAt)"
 } else {
-    $Trigger = New-ScheduledTaskTrigger -Daily -At $RunAt
+    $ScheduleTrigger = New-ScheduledTaskTrigger -Daily -At $RunAt
     $ScheduleDesc = "daily at $RunAt"
 }
+
+$LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$LogonTrigger.Delay = "PT1M"
 
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
+    -RunOnlyIfIdle:$false `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
 
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc)."
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($ScheduleTrigger, $LogonTrigger) -Settings $Settings -Force | Out-Null
+Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc + AtLogOn for $env:USERNAME)."
 Write-Host "Test immediately with: Start-ScheduledTask -TaskName $TaskName"
