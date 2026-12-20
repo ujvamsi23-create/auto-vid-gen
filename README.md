@@ -122,11 +122,12 @@ CRON_TZ=Asia/Kolkata
 0 20 * * * cd /home/ubuntu/auto-vid-gen && /usr/bin/flock -n /tmp/auto-vid-gen.lock /home/ubuntu/auto-vid-gen/.venv/bin/python main.py --run-once >> logs/cron.log 2>&1
 ```
 
-### Option C: Windows Task Scheduler (Daily Autopilot on Windows)
+### Option C: Windows Task Scheduler (Automated Autopilot on Windows)
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1 -RunAt "20:00"
+powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1 -RunAt "20:00" -RunsPerDay 30
 ```
-This registers `AutoVidGenDaily` to start Ollama if needed and run `python main.py --run-once` daily at `20:00` (8:00 PM) local time.
+This registers `AutoVidGenDaily` to start Ollama if needed and run `python main.py --run-once` **30 times/day** (every 48 minutes, anchored at `20:00`) with overlap protection (`MultipleInstances IgnoreNew`).
+*(Note: Standard YouTube Data API v3 projects have a `10,000 units/day` default quota = max **6 uploads/day** at `1,600 units/upload` unless Google approves a quota increase.)*
 
 ### Research & Monetization Env Keys
 - `RSS_FEED_URLS`: Comma-separated RSS/Atom feeds for trending topic research before scripting.

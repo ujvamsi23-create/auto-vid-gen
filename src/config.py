@@ -35,6 +35,7 @@ class Settings:
     niche: str = os.getenv("CHANNEL_NICHE", "computer engineering explainers")
     language: str = os.getenv("CHANNEL_LANGUAGE", "Global English")
     schedule_time: str = os.getenv("SCHEDULE_TIME", "20:00")
+    runs_per_day: int = int(os.getenv("RUNS_PER_DAY", "30"))
     target_duration_sec: int = int(os.getenv("TARGET_DURATION_SEC", "60"))
     scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
     cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)

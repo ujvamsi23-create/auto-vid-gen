@@ -1,6 +1,7 @@
 param(
     [string]$TaskName = "AutoVidGenDaily",
-    [string]$RunAt = "20:00"
+    [string]$RunAt = "20:00",
+    [int]$RunsPerDay = 30
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,21 +16,57 @@ $RunnerScript = Join-Path $RepoDir "scripts\run_daily.ps1"
 $RunnerContent = @"
 `$ErrorActionPreference = 'Continue'
 Set-Location '$RepoDir'
-if (-not (Get-Process -Name ollama -ErrorAction SilentlyContinue)) {
+New-Item -ItemType Directory -Force -Path 'logs' | Out-Null
+`$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+Add-Content -Path 'logs\scheduler.log' -Value "`n=== Scheduled trigger `$ts ==="
+
+`$ollamaUp = `$false
+try {
+    Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 3 | Out-Null
+    `$ollamaUp = `$true
+} catch {
+    `$ollamaUp = `$false
+}
+
+if (-not `$ollamaUp) {
+    Get-Process | Where-Object { `$_.ProcessName -match '^ollama' } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
     `$ollama = Join-Path `$env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
     if (Test-Path `$ollama) {
         Start-Process `$ollama -ArgumentList 'serve' -WindowStyle Hidden
-        Start-Sleep -Seconds 4
+        for (`$i = 0; `$i -lt 10; `$i++) {
+            Start-Sleep -Seconds 2
+            try {
+                Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 | Out-Null
+                break
+            } catch {}
+        }
     }
 }
-& '$PythonExe' main.py --run-once
+
+& '$PythonExe' main.py --run-once *>> 'logs\scheduler.log'
+Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+exit `$LASTEXITCODE
 "@
 Set-Content -Path $RunnerScript -Value $RunnerContent -Encoding UTF8
 
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerScript`""
-$Trigger = New-ScheduledTaskTrigger -Daily -At $RunAt
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+if ($RunsPerDay -gt 1) {
+    $IntervalMinutes = [Math]::Max(1, [int][Math]::Floor(1440 / $RunsPerDay))
+    $Trigger = New-ScheduledTaskTrigger -Once -At $RunAt -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
+    $ScheduleDesc = "$RunsPerDay times/day (every $IntervalMinutes minutes, anchored at $RunAt)"
+} else {
+    $Trigger = New-ScheduledTaskTrigger -Daily -At $RunAt
+    $ScheduleDesc = "daily at $RunAt"
+}
+
+$Settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-Write-Host "Registered Windows Scheduled Task '$TaskName' daily at $RunAt."
+Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc)."
 Write-Host "Test immediately with: Start-ScheduledTask -TaskName $TaskName"

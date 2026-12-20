@@ -13,7 +13,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from src.api_server import start_dashboard_server
 from src.config import Settings, get_settings
@@ -202,8 +202,8 @@ class PipelineRunner:
                 self._cleanup_workdir(work_dir)
 
 
-def run_daemon(runner: PipelineRunner, schedule_time: str) -> None:
-    """Run the pipeline once per day at HH:MM local system time."""
+def run_daemon(runner: PipelineRunner, schedule_time: str, runs_per_day: int = 30) -> None:
+    """Run the pipeline either once per day at HH:MM or evenly spaced N times per day."""
     stop_requested = False
 
     def _handle_signal(signum: int, _frame: Any) -> None:
@@ -213,6 +213,17 @@ def run_daemon(runner: PipelineRunner, schedule_time: str) -> None:
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+
+    if runs_per_day > 1:
+        interval_min = max(1, 1440 // runs_per_day)
+        next_run = datetime.now()
+        runner.logger.info("Daemon started: running %dx/day (every %d minutes).", runs_per_day, interval_min)
+        while not stop_requested:
+            if datetime.now() >= next_run:
+                runner.run_once()
+                next_run = datetime.now() + timedelta(minutes=interval_min)
+            time.sleep(15)
+        return
 
     target = datetime.strptime(schedule_time, "%H:%M").time()
     last = None
@@ -259,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
 
     runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload)
     if args.daemon:
-        run_daemon(runner, settings.schedule_time)
+        run_daemon(runner, settings.schedule_time, settings.runs_per_day)
         return 0
     return runner.run_once()
 

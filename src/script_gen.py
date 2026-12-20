@@ -131,8 +131,25 @@ class ScriptGenerator:
         self.logger = logger
         self.seed_ingestor = SeedIngestor(settings, logger)
 
-    def _build_response_schema(self) -> dict[str, Any]:
+    def _build_response_schema(self, compact: bool = False) -> dict[str, Any]:
         """Return JSON Schema for Ollama grammar-constrained generation."""
+        if compact:
+            return {
+                "type": "object",
+                "required": ["topic", "title", "description", "hashtags", "narration"],
+                "properties": {
+                    "topic": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "hashtags": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "items": {"type": "string"},
+                    },
+                    "narration": {"type": "string"},
+                },
+            }
         count = self.settings.scene_count
         return {
             "type": "object",
@@ -180,20 +197,20 @@ class ScriptGenerator:
             },
         }
 
-    def _call_ollama(self, prompt: str) -> str:
+    def _call_ollama(self, prompt: str, compact: bool = False) -> str:
         url = f"{self.settings.ollama_base_url}/api/generate"
         payload = {
             "model": self.settings.ollama_model,
             "system": SYSTEM_PROMPT,
             "prompt": prompt,
             "stream": False,
-            "format": self._build_response_schema(),
+            "format": self._build_response_schema(compact=compact),
             # Release Ollama VRAM immediately so TTS and Diffusers can load cleanly.
             "keep_alive": 0,
             "options": {
                 "temperature": 0.55,
                 "num_ctx": 2048,
-                "num_predict": 900,
+                "num_predict": 450 if compact else 900,
             },
         }
         if self.settings.ollama_model.lower().startswith("qwen3"):
@@ -225,11 +242,12 @@ class ScriptGenerator:
         avoid_topics: list[str],
         inspiration_seeds: list[str] | None = None,
         feedback: str = "",
+        compact: bool = False,
     ) -> str:
         avoid_block = "\n".join(f"- {t}" for t in avoid_topics[:30]) or "- None yet"
         seeds_block = ""
         if inspiration_seeds:
-            formatted_seeds = "\n".join(f"- {s}" for s in inspiration_seeds[:6])
+            formatted_seeds = "\n".join(f"- {s}" for s in inspiration_seeds[:4])
             seeds_block = (
                 "\nOptional trending research angles (use ONLY if relevant and original; never copy verbatim):\n"
                 f"{formatted_seeds}\n"
@@ -237,6 +255,24 @@ class ScriptGenerator:
         feedback_block = f"\nCorrection required from previous attempt: {feedback}\n" if feedback else ""
         seconds = self.settings.target_duration_sec
         per_scene = round(seconds / self.settings.scene_count, 2)
+        if compact:
+            return f"""Create an original short-form video script engineered for high retention and watch-time completion.
+Niche: {self.settings.niche}
+Language & Tone: {self.settings.language}, punchy, clear, accessible.
+Target duration: {seconds} seconds.
+Narration length: {int(1.8*seconds)} to {int(2.2*seconds)} words total (strictly under {int(2.8*seconds)} words). Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
+{seeds_block}
+Do NOT repeat or closely resemble any of these previously covered topics:
+{avoid_block}
+{feedback_block}
+Return strict JSON with this exact structure:
+{{
+  "topic": "concise unique topic premise",
+  "title": "accurate title under 60 characters",
+  "description": "short summary mentioning AI animation",
+  "hashtags": ["#shorts", "#computing"],
+  "narration": "complete voiceover script without stage directions"
+}}"""
         return f"""Create an original short-form video package engineered for high retention and watch-time completion.
 Niche: {self.settings.niche}
 Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
@@ -280,20 +316,38 @@ Return strict JSON with this exact structure:
             if cleaned_tags:
                 package["hashtags"] = cleaned_tags[:5]
 
+        framings = [
+            "wide establishing view",
+            "step-by-step diagram close-up",
+            "isometric system view",
+            "tight focal detail shot",
+            "overhead blueprint angle",
+            "split-screen comparison",
+            "high-contrast macro view",
+            "progressive state trace",
+            "low-angle dramatic reveal",
+            "clean summary recap frame",
+        ]
+        if not str(package.get("character_anchor", "")).strip():
+            package["character_anchor"] = "clean minimal dark-slate vector diagram with glowing mint highlights"
+        if "scenes" not in package or not isinstance(package.get("scenes"), list) or not package["scenes"]:
+            per_scene = round(target_duration / scene_count, 2)
+            anchor = str(package["character_anchor"]).strip()
+            package["scenes"] = [
+                {
+                    "scene_number": idx,
+                    "duration_seconds": (
+                        round(target_duration - per_scene * (scene_count - 1), 2)
+                        if idx == scene_count
+                        else per_scene
+                    ),
+                    "visual_prompt": f"{anchor}, {framings[(idx - 1) % len(framings)]}",
+                    "motion_hint": "subtle push-in",
+                }
+                for idx in range(1, scene_count + 1)
+            ]
         scenes = package.get("scenes")
         if isinstance(scenes, list) and len(scenes) == scene_count:
-            framings = [
-                "wide establishing view",
-                "step-by-step diagram close-up",
-                "isometric system view",
-                "tight focal detail shot",
-                "overhead blueprint angle",
-                "split-screen comparison",
-                "high-contrast macro view",
-                "progressive state trace",
-                "low-angle dramatic reveal",
-                "clean summary recap frame",
-            ]
             seen_shots: set[str] = set()
             total_dur = 0.0
             for idx, scene in enumerate(scenes, start=1):
@@ -333,11 +387,17 @@ Return strict JSON with this exact structure:
         technical = re.search(r"comput|programming|software|coding|algorithm", self.settings.niche, re.I) and (
             "english" in self.settings.language.lower() or self.settings.language.lower() == "en"
         )
+        compact = self.settings.renderer == "windows"
         feedback = ""
 
         for attempt in range(1, max_attempts + 1):
             self.logger.info("Generating script via Ollama (%s), attempt %d/%d", self.settings.ollama_model, attempt, max_attempts)
-            prompt = self._build_prompt(recent_topics, inspiration_seeds=inspiration_seeds, feedback=feedback)
+            prompt = self._build_prompt(
+                recent_topics,
+                inspiration_seeds=inspiration_seeds,
+                feedback=feedback,
+                compact=compact,
+            )
             if technical:
                 example = _example(index)
                 prompt += (
@@ -347,7 +407,7 @@ Return strict JSON with this exact structure:
                     "Avoid unsupported claims and extra statistics.\n" + example
                 )
             try:
-                raw_output = self._call_ollama(prompt)
+                raw_output = self._call_ollama(prompt, compact=compact)
                 package = _extract_json_object(raw_output)
                 self._normalize_package(package, self.settings.scene_count, self.settings.target_duration_sec)
                 if technical and isinstance(package, dict) and isinstance(package.get("narration"), str):

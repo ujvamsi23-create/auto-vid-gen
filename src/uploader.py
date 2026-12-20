@@ -72,7 +72,7 @@ class Uploader:
 
         youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
         raw_title = re.sub(r"[<>]", "", str(package["title"]).strip())
-        title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:51]} #shorts"
+        title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:87]} #shorts"
         hashtags = " ".join(str(t) for t in package.get("hashtags", ["#shorts"]))
         cta = re.sub(r"[<>]", "", str(getattr(self.settings, "monetization_cta", "") or "").strip())
         cta_block = f"\n\n{cta}" if cta else ""
