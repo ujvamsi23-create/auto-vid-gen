@@ -32,7 +32,12 @@ class Settings:
     db_path: Path = BASE_DIR / "data" / "history.db"
 
     # Scheduling & Channel
-    niche: str = os.getenv("CHANNEL_NICHE", "computer engineering explainers")
+    channel_name: str = os.getenv("CHANNEL_NAME", "Parallax Pulse")
+    niche: str = os.getenv("CHANNEL_NICHE", "multi-genre")
+    channel_genres: str = os.getenv(
+        "CHANNEL_GENRES",
+        "sci-fi,mystery,history,cosmos,future-tech,psychology",
+    )
     language: str = os.getenv("CHANNEL_LANGUAGE", "Global English")
     schedule_time: str = os.getenv("SCHEDULE_TIME", "20:00")
     runs_per_day: int = int(os.getenv("RUNS_PER_DAY", "30"))
@@ -49,7 +54,8 @@ class Settings:
     ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "360"))
 
     # Audio & Subtitles
-    tts_engine: str = os.getenv("TTS_ENGINE", "kokoro").strip().lower()
+    tts_engine: str = os.getenv("TTS_ENGINE", "edge").strip().lower()
+    edge_voice: str = os.getenv("EDGE_VOICE", "auto").strip()
     kokoro_lang_code: str = os.getenv("KOKORO_LANG_CODE", "a")
     kokoro_voice: str = os.getenv("KOKORO_VOICE", "af_heart")
     piper_bin: str = os.getenv("PIPER_BIN", "piper")

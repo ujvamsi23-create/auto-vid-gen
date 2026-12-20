@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
 from src.notifier import Notifier
+from src.preview import _theme_for_story, _voice_for_genre
 from src.script_gen import ScriptGenerator
 from src.seed_ingestor import SeedIngestor
 from src.uploader import Uploader
@@ -153,6 +154,23 @@ class TestHistoryAndValidation(unittest.TestCase):
             self.assertEqual(report.instagram_url, "https://instagram.com/reel/99")
             caption_sent = mock_post.call_args_list[0].kwargs["data"]["caption"]
             self.assertIn("Join our newsletter -> https://example.com", caption_sent)
+
+    def test_multi_genre_rotation_and_voice_themes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(
+                data_dir=Path(tmp),
+                db_path=Path(tmp) / "h.db",
+                niche="multi-genre",
+                channel_genres="sci-fi,mystery,history,cosmos,future-tech,psychology",
+            )
+            gen = ScriptGenerator(settings, HistoryDB(settings.db_path), logging.getLogger(__name__))
+            picked = [gen._pick_genre(i)[0] for i in range(6)]
+            self.assertEqual(picked, ["sci-fi", "mystery", "history", "cosmos", "future-tech", "psychology"])
+            for g in picked:
+                theme = _theme_for_story({"genre": g})
+                voice, _rate = _voice_for_genre(g)
+                self.assertEqual(len(theme), 5)
+                self.assertIn("Neural", voice)
 
 
 if __name__ == "__main__":

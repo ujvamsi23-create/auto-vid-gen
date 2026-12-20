@@ -3,7 +3,8 @@ python-dotenv>=1.0.1
 requests>=2.32.3
 schedule>=1.2.2
 
-# Local TTS & Whisper transcription
+# Natural Neural TTS & Local TTS / Whisper transcription
+edge-tts>=7.0.0
 kokoro>=0.9.4
 soundfile>=0.12.1
 numpy>=1.26.4,<2.3.0

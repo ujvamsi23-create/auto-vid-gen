@@ -16,9 +16,37 @@ from src.db import HistoryDB, normalize_topic
 from src.seed_ingestor import SeedIngestor
 
 
-SYSTEM_PROMPT = """Write original vertical videos for a curious general audience.
-Use concrete examples. Avoid imitation, copyrighted characters, invented quotes, claims of personal experience and fake sources.
+SYSTEM_PROMPT = """Write gripping, original short-form vertical videos for a global curious audience.
+Use vivid storytelling, concrete hooks, and natural spoken rhythm. Avoid imitation, copyrighted characters, invented quotes, claims of personal experience, fake sources, and dry textbook phrasing.
 Output ONLY valid JSON matching the exact schema requested, with no markdown fences or commentary."""
+
+
+GENRE_PROFILES: dict[str, tuple[str, str]] = {
+    "sci-fi": (
+        "Original Sci-Fi Micro-Story",
+        "Open mid-crisis or with an eerie futuristic discovery. Build suspense quickly with vivid sensory imagery and land an unforgettable twist.",
+    ),
+    "mystery": (
+        "Dark Mystery & Unexplained Enigmas",
+        "Open with a chilling real-world anomaly or historical riddle. Layer intriguing clues cleanly and leave the viewer stunned.",
+    ),
+    "history": (
+        "Hidden History & Forgotten Inventions",
+        "Open with a shocking forgotten moment or bizarre ancient breakthrough. Reveal why it secretly shaped today's world.",
+    ),
+    "cosmos": (
+        "Mind-Bending Cosmos & Physics",
+        "Open with a jaw-dropping scale comparison or cosmic paradox. Make vast space or quantum physics feel immediate and astonishing.",
+    ),
+    "future-tech": (
+        "Future Tech & AI Paradoxes",
+        "Open with a surprising real-world AI or engineering paradox. Reveal how the hidden mechanism works without dry jargon.",
+    ),
+    "psychology": (
+        "Human Psychology & Brain Glitches",
+        "Open by calling out a relatable cognitive bias or split-second mental trap. Prove it with a quick mental test the viewer feels instantly.",
+    ),
+}
 
 
 def _example(index: int) -> str:
@@ -237,12 +265,25 @@ class ScriptGenerator:
             raise RuntimeError(f"Unexpected Ollama response payload: {data}")
         return data["response"]
 
+    def _pick_genre(self, index: int) -> tuple[str, str, str]:
+        """Rotate genres on multi-genre channels, or honor a fixed CHANNEL_NICHE."""
+        niche_clean = self.settings.niche.strip()
+        if niche_clean.lower() in {"auto", "multi-genre", "rotating", "all"}:
+            configured = [g.strip().lower() for g in self.settings.channel_genres.split(",") if g.strip()]
+            valid = [g for g in configured if g in GENRE_PROFILES] or list(GENRE_PROFILES.keys())
+            key = valid[index % len(valid)]
+            label, direction = GENRE_PROFILES[key]
+            return key, label, direction
+        return "explainer", niche_clean, "Open with a sharp hook, explain clearly with vivid examples, and land a memorable takeaway."
+
     def _build_prompt(
         self,
         avoid_topics: list[str],
         inspiration_seeds: list[str] | None = None,
         feedback: str = "",
         compact: bool = False,
+        genre_label: str = "",
+        genre_direction: str = "",
     ) -> str:
         avoid_block = "\n".join(f"- {t}" for t in avoid_topics[:30]) or "- None yet"
         seeds_block = ""
@@ -255,12 +296,14 @@ class ScriptGenerator:
         feedback_block = f"\nCorrection required from previous attempt: {feedback}\n" if feedback else ""
         seconds = self.settings.target_duration_sec
         per_scene = round(seconds / self.settings.scene_count, 2)
+        active_niche = genre_label or self.settings.niche
+        style_note = f"\nStorytelling Direction: {genre_direction}" if genre_direction else ""
         if compact:
-            return f"""Create an original short-form video script engineered for high retention and watch-time completion.
-Niche: {self.settings.niche}
-Language & Tone: {self.settings.language}, punchy, clear, accessible.
+            return f"""Create a gripping, natural-sounding short-form video script engineered for maximum retention.
+Genre / Niche: {active_niche}
+Language & Tone: {self.settings.language}, vivid, conversational, cinematic (never robotic or textbook-like; never start with "Welcome back" or "In today's video").{style_note}
 Target duration: {seconds} seconds.
-Narration length: {int(1.8*seconds)} to {int(2.2*seconds)} words total (strictly under {int(2.8*seconds)} words). Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
+Narration length: {int(1.8*seconds)} to {int(2.2*seconds)} words total (strictly under {int(2.8*seconds)} words). Use short, natural spoken sentences. Open in the first 3 seconds with an irresistible hook and end with a punchy twist or thought-provoking question.
 {seeds_block}
 Do NOT repeat or closely resemble any of these previously covered topics:
 {avoid_block}
@@ -268,14 +311,14 @@ Do NOT repeat or closely resemble any of these previously covered topics:
 Return strict JSON with this exact structure:
 {{
   "topic": "concise unique topic premise",
-  "title": "accurate title under 60 characters",
-  "description": "short summary mentioning AI animation",
-  "hashtags": ["#shorts", "#computing"],
-  "narration": "complete voiceover script without stage directions"
+  "title": "high-CTR curiosity title under 55 characters",
+  "description": "engaging 2-sentence summary",
+  "hashtags": ["#shorts", "#storytelling"],
+  "narration": "natural spoken voiceover script without stage directions"
 }}"""
         return f"""Create an original short-form video package engineered for high retention and watch-time completion.
-Niche: {self.settings.niche}
-Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
+Genre / Niche: {active_niche}
+Language & Tone: {self.settings.language}, punchy, cinematic, natural spoken rhythm.{style_note}
 Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
 Narration length: {int(1.8*seconds)} to {int(2.3*seconds)} words total (strictly under {int(2.8*seconds)} words). Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
 Maintain strict visual consistency by defining a concise "character_anchor" description (under 15 words), and keep each scene's "visual_prompt" concise (6-12 words describing a distinct camera angle or diagram step; the pipeline prepends character_anchor automatically).
@@ -384,6 +427,7 @@ Return strict JSON with this exact structure:
         inspiration_seeds = self.seed_ingestor.fetch_inspiration_seeds(limit_per_feed=3)
         with self.db._connect() as conn:
             index = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
+        genre_key, genre_label, genre_direction = self._pick_genre(index)
         technical = re.search(r"comput|programming|software|coding|algorithm", self.settings.niche, re.I) and (
             "english" in self.settings.language.lower() or self.settings.language.lower() == "en"
         )
@@ -391,12 +435,20 @@ Return strict JSON with this exact structure:
         feedback = ""
 
         for attempt in range(1, max_attempts + 1):
-            self.logger.info("Generating script via Ollama (%s), attempt %d/%d", self.settings.ollama_model, attempt, max_attempts)
+            self.logger.info(
+                "Generating script via Ollama (%s, genre=%s), attempt %d/%d",
+                self.settings.ollama_model,
+                genre_key,
+                attempt,
+                max_attempts,
+            )
             prompt = self._build_prompt(
                 recent_topics,
-                inspiration_seeds=inspiration_seeds,
+                inspiration_seeds=inspiration_seeds if genre_key in {"future-tech", "cosmos", "explainer"} else None,
                 feedback=feedback,
                 compact=compact,
+                genre_label=genre_label,
+                genre_direction=genre_direction,
             )
             if technical:
                 example = _example(index)
@@ -437,8 +489,9 @@ Return strict JSON with this exact structure:
                 if anchor and anchor.lower() not in vp.lower():
                     scene["visual_prompt"] = f"{anchor}, {vp}"
 
+            package["genre"] = genre_key
             self.db.reserve_episode(run_id, package)
-            self.logger.info("Reserved unique topic '%s' (%s)", topic, package["title"])
+            self.logger.info("Reserved unique topic '%s' (%s) [genre=%s]", topic, package["title"], genre_key)
             return package
 
         raise RuntimeError(f"Failed to generate a valid, non-duplicate script after {max_attempts} attempts.")
