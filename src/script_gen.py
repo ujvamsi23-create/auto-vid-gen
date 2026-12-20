@@ -241,7 +241,7 @@ class ScriptGenerator:
 Niche: {self.settings.niche}
 Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
 Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
-Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
+Narration length: {int(1.8*seconds)} to {int(2.3*seconds)} words total (strictly under {int(2.8*seconds)} words). Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
 Maintain strict visual consistency by defining a concise "character_anchor" description (under 15 words), and keep each scene's "visual_prompt" concise (6-12 words describing a distinct camera angle or diagram step; the pipeline prepends character_anchor automatically).
 {seeds_block}
 Do NOT repeat or closely resemble any of these previously covered topics:

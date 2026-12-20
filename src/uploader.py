@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -70,13 +71,14 @@ class Uploader:
         creds.refresh(Request())
 
         youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
-        raw_title = str(package["title"]).strip()
+        raw_title = re.sub(r"[<>]", "", str(package["title"]).strip())
         title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:51]} #shorts"
         hashtags = " ".join(str(t) for t in package.get("hashtags", ["#shorts"]))
-        cta = str(getattr(self.settings, "monetization_cta", "") or "").strip()
+        cta = re.sub(r"[<>]", "", str(getattr(self.settings, "monetization_cta", "") or "").strip())
         cta_block = f"\n\n{cta}" if cta else ""
+        raw_desc = re.sub(r"[<>]", "", str(package["description"]).strip())
         description = (
-            f"{package['description'].strip()}"
+            f"{raw_desc}"
             f"{cta_block}\n\n"
             "Disclosure: Created with locally hosted AI animation & voice synthesis.\n\n"
             f"{hashtags}"
@@ -227,7 +229,21 @@ class Uploader:
                     # Raw HTTP errors may contain tokens and resumable upload URLs.
                     status = getattr(getattr(exc, "response", None), "status_code", None)
                     status = status or getattr(getattr(exc, "resp", None), "status", None)
-                    message = f"{name} failed ({type(exc).__name__}, HTTP {status or 'unknown'})"
+                    detail = ""
+                    raw_content = getattr(exc, "content", None)
+                    if isinstance(raw_content, (bytes, bytearray)):
+                        try:
+                            err_json = json.loads(raw_content.decode("utf-8", errors="ignore")).get("error", {})
+                            reason = (err_json.get("errors") or [{}])[0].get("reason", "")
+                            err_msg = str(err_json.get("message", ""))[:160]
+                            if reason or err_msg:
+                                detail = f" [{reason}: {err_msg}]"
+                        except Exception:
+                            detail = ""
+                    message = f"{name} failed ({type(exc).__name__}, HTTP {status or 'unknown'}){detail}"
+                    if status == 400:
+                        with db:
+                            db.execute("DELETE FROM receipts WHERE platform=? AND sha256=? AND url IS NULL", (name, fingerprint))
                     pending = db.execute("SELECT 1 FROM receipts WHERE platform=? AND sha256=? "
                                          "AND url IS NULL", (name, fingerprint)).fetchone()
                     if pending:
