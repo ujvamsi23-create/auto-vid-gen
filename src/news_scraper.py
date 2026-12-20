@@ -15,6 +15,7 @@ import requests
 
 from src.config import Settings
 from src.db import HistoryDB
+from src.safety_filter import is_safe_candidate, safe_topic_score
 
 
 USER_AGENT = "ParallaxPulseDocumentaryBot/1.0 (+https://github.com/ujvamsi23-create/auto-vid-gen)"
@@ -163,7 +164,7 @@ class PublicNewsScraper:
             art_resp = self._http_get(item["url"], timeout=7)
             paragraphs = extract_article_paragraphs(art_resp.text, max_paragraphs=7)
             for p in paragraphs:
-                if p not in facts:
+                if p not in facts and is_safe_candidate(p):
                     facts.append(p)
         except Exception as exc:
             self.logger.warning("Article body scrape skipped for %s (%s); using RSS summary.", item["url"], exc)
@@ -191,6 +192,8 @@ class PublicNewsScraper:
             year = event.get("year")
             pages = event.get("pages") or []
             if not text or not pages:
+                continue
+            if not is_safe_candidate(text):
                 continue
             title_candidate = f"{year}: {text[:95]}"
             if title_candidate in skip_topics or self.db.is_duplicate_topic(title_candidate):
@@ -255,19 +258,24 @@ class PublicNewsScraper:
             except Exception as exc:
                 self.logger.warning("News feed skipped (%s): %s", feed_url, exc)
 
-        # Prioritize geopolitical keywords first
-        geo_keywords = ("summit", "treaty", "border", "sanction", "election", "war", "trade", "tariff", "security", "parliament", "diplomat", "missile", "energy", "strait", "climate", "un ", "nato")
+        # Require both clean safety check and constructive trade/diplomacy/infrastructure/science relevance.
+        candidates = [
+            item for item in candidates
+            if is_safe_candidate(f"{item['title']} {item['summary']}")
+            and safe_topic_score(f"{item['title']} {item['summary']}") >= 1
+        ]
         candidates.sort(
-            key=lambda item: sum(1 for kw in geo_keywords if kw in (item["title"] + " " + item["summary"]).lower()),
+            key=lambda item: safe_topic_score(f"{item['title']} {item['summary']}"),
             reverse=True,
         )
 
         for item in candidates:
             if item["title"] in recent_set or self.db.is_duplicate_topic(item["title"]):
                 continue
-            category = "geopolitics" if any(kw in item["title"].lower() for kw in geo_keywords) else "current_affairs"
-            dossier = self._scrape_news_dossier(item, category=category)
-            self.logger.info("Scraped %s dossier from %s: %s", category, dossier.source_name, dossier.headline)
+            dossier = self._scrape_news_dossier(item, category="geopolitics" if safe_topic_score(item["title"]) > 0 else "current_affairs")
+            if not is_safe_candidate(" ".join(dossier.summary_facts)):
+                continue
+            self.logger.info("Scraped safe %s dossier from %s: %s", dossier.category, dossier.source_name, dossier.headline)
             return dossier
 
         # Final fallback to historical feed if all news items were already covered

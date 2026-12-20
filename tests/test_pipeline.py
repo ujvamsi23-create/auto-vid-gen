@@ -16,6 +16,7 @@ from src.longform_renderer import _fmt_chapter_ts
 from src.news_scraper import PublicNewsScraper, extract_article_paragraphs
 from src.notifier import Notifier
 from src.preview import _theme_for_story, _voice_for_genre
+from src.safety_filter import SafetyPolicyError, is_safe_candidate, validate_package_safety
 from src.script_gen import ScriptGenerator
 from src.seed_ingestor import SeedIngestor
 from src.uploader import Uploader
@@ -216,6 +217,38 @@ class TestHistoryAndValidation(unittest.TestCase):
             report = Uploader(settings, logging.getLogger(__name__)).publish_all(mp4, pkg)
             self.assertEqual(report.youtube_url, "https://youtube.com/watch?v=doc123")
             mock_ig.assert_not_called()
+
+    def test_safety_filter_blocks_controversy_defamation_and_verbatim_copy(self) -> None:
+        self.assertFalse(is_safe_candidate("Airstrike and casualties reported near port"))
+        self.assertFalse(is_safe_candidate("Minister indicted in corruption scandal and bribery probe"))
+        self.assertTrue(is_safe_candidate("New maritime trade treaty links Asian and European rail corridors"))
+
+        bad_pkg = {
+            "topic": "Canal economics",
+            "title": "How Canals Shape Trade",
+            "description": "Overview",
+            "narration": "Officials accused of embezzlement faced protests.",
+        }
+        with self.assertRaises(SafetyPolicyError):
+            validate_package_safety(bad_pkg)
+
+        source = ["The Panama Canal connects the Atlantic and Pacific oceans through a series of engineered locks."]
+        copied_pkg = {
+            "topic": "Panama Canal",
+            "title": "Engineering the Locks",
+            "description": "Overview",
+            "narration": "The Panama Canal connects the Atlantic and Pacific oceans through a series of engineered locks.",
+        }
+        with self.assertRaises(SafetyPolicyError):
+            validate_package_safety(copied_pkg, source_facts=source)
+
+        safe_pkg = {
+            "topic": "Panama Canal engineering",
+            "title": "How Giant Water Locks Lift Cargo Ships",
+            "description": "An educational look at maritime geography and trade corridors.",
+            "narration": "Every day, massive container vessels cross an elevated freshwater lake between two oceans using gravity-fed chambers.",
+        }
+        validate_package_safety(safe_pkg, source_facts=source)
 
 
 if __name__ == "__main__":

@@ -13,12 +13,13 @@ import requests
 from src.config import Settings
 from src.db import HistoryDB
 from src.news_scraper import NewsDossier, PublicNewsScraper
+from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.script_gen import _extract_json_object
 
 
-LONGFORM_SYSTEM_PROMPT = """You are an investigative documentary writer covering geopolitics, world history, and current affairs.
-Base every factual claim strictly on the verified research notes provided. Never invent quotes, statistics, or events.
-Write in crisp, authoritative, natural spoken English suitable for a 16:9 YouTube documentary.
+LONGFORM_SYSTEM_PROMPT = """You are a neutral, advertiser-friendly documentary writer covering global geography, trade, diplomacy, and verifiable history.
+Maintain strict editorial balance. Never take partisan sides, never accuse named individuals or groups of crimes, never include graphic violence, hate, or unverified claims, and never copy source sentences verbatim.
+Paraphrase all verified facts into original educational English prose suitable for a broad 16:9 YouTube audience.
 Output ONLY valid JSON matching the requested schema."""
 
 
@@ -215,6 +216,13 @@ Return JSON strictly matching the schema."""
             "narration": full_narration,
             "chapters": chapters_out,
         }
+        try:
+            validate_package_safety(package, source_facts=dossier.summary_facts)
+        except SafetyPolicyError as exc:
+            self.logger.warning("Long-form package blocked by safety filter (%s); retrying with history dossier.", exc)
+            if prefer_category != "history":
+                return self.generate_longform_package(run_id, prefer_category="history")
+            raise
         self.db.reserve_episode(run_id, package)
         self.logger.info(
             "Reserved long-form documentary '%s' (%d chapters, %d words)",

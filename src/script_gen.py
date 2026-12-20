@@ -13,6 +13,7 @@ import requests
 
 from src.config import Settings
 from src.db import HistoryDB, normalize_topic
+from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.seed_ingestor import SeedIngestor
 
 
@@ -488,6 +489,13 @@ Return strict JSON with this exact structure:
                 vp = str(scene["visual_prompt"]).strip()
                 if anchor and anchor.lower() not in vp.lower():
                     scene["visual_prompt"] = f"{anchor}, {vp}"
+
+            try:
+                validate_package_safety(package)
+            except SafetyPolicyError as safety_exc:
+                self.logger.warning("Short script rejected by safety filter on attempt %d: %s", attempt, safety_exc)
+                feedback = "Choose a completely non-controversial, family-friendly, educational topic with no violence, accusations, or quotes."
+                continue
 
             package["genre"] = genre_key
             self.db.reserve_episode(run_id, package)
