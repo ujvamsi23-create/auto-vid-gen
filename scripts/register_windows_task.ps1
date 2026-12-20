@@ -22,7 +22,7 @@ Add-Content -Path 'logs\scheduler.log' -Value "`n=== Scheduled trigger `$ts ==="
 
 # Keep system awake (display may stay off) only while rendering/uploading
 Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name 'Win32Power' -Namespace 'AutoVidGen' -ErrorAction SilentlyContinue
-[void][AutoVidGen.Win32Power]::SetThreadExecutionState(0x80000001)
+[void][AutoVidGen.Win32Power]::SetThreadExecutionState([Convert]::ToUInt32('80000001', 16))
 
 try {
     `$ollamaUp = `$false
@@ -52,7 +52,7 @@ try {
     & '$PythonExe' main.py --run-once *>> 'logs\scheduler.log'
     Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
 } finally {
-    [void][AutoVidGen.Win32Power]::SetThreadExecutionState(0x80000000)
+    [void][AutoVidGen.Win32Power]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16))
 }
 exit `$LASTEXITCODE
 "@
