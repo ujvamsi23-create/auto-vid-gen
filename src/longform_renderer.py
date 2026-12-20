@@ -1,13 +1,10 @@
-"""16:9 (1920x1080) horizontal documentary renderer with neural TTS, chapter cards, and timestamps."""
+"""16:9 (1920x1080) horizontal documentary renderer with gapless neural TTS and dynamic visuals."""
 
 from __future__ import annotations
 
-import asyncio
 import io
-import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +16,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from src.config import Settings
+from src.media_utils import TimedBeat, fetch_public_visuals, ken_burns_crop, synthesize_continuous_speech
 
 
 FPS = 24
@@ -30,21 +28,6 @@ DOC_THEMES = {
     "current_affairs": ("#0b111e", "#2dd4bf", "#fb7185", "#94a3b8", "WORLD AFFAIRS"),
     "history": ("#130f0c", "#fbbf24", "#ea580c", "#b8a898", "WORLD HISTORY"),
 }
-
-SPEECH_FALLBACK = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$v = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$v.Rate = 0
-$i = 0
-foreach ($line in (Get-Content -Raw -Encoding UTF8 lines.json | ConvertFrom-Json)) {
-    $v.SetOutputToWaveFile((Join-Path $pwd "$i.wav"))
-    $v.Speak([string]$line)
-    $v.SetOutputToNull()
-    $i++
-}
-$v.Dispose()
-"""
 
 
 @lru_cache(None)
@@ -77,49 +60,6 @@ def _fmt_chapter_ts(seconds: float) -> str:
     if hours > 0:
         return f"{hours:02d}:{mins:02d}:{secs:02d}"
     return f"{mins:02d}:{secs:02d}"
-
-
-async def _edge_synth_batch(lines: list[str], root: Path, voice: str, rate: str = "+2%") -> None:
-    import edge_tts
-
-    sem = asyncio.Semaphore(4)
-
-    async def _one(idx: int, text: str) -> None:
-        async with sem:
-            comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-            await comm.save(str(root / f"{idx}.mp3"))
-
-    await asyncio.gather(*(_one(i, line) for i, line in enumerate(lines)))
-
-
-def _synthesize_segments(lines: list[str], root: Path, ffmpeg: str, voice: str) -> None:
-    try:
-        asyncio.run(_edge_synth_batch(lines, root, voice=voice))
-        for i in range(len(lines)):
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(root / f"{i}.mp3"),
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(root / f"{i}.wav"),
-                ],
-                check=True,
-            )
-        return
-    except Exception as exc:
-        print(f"Long-form edge-tts fallback ({exc}); using System.Speech.")
-
-    (root / "lines.json").write_text(json.dumps(lines), encoding="utf-8")
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", SPEECH_FALLBACK], cwd=root, check=True)
 
 
 def _draw_static_chapter_base(
@@ -177,9 +117,9 @@ def _draw_static_chapter_base(
             d.text((156, card_top + 24 + li * 36), bl, font=_font(30, bold=is_active), fill="#f1f5f9" if is_active else dim)
         y_cursor = card_bottom + 20
 
-    # Right radar/timeline panel frame
+    # Right visual stage frame (hosts changing Ken Burns photos + dynamic overlays)
     d.rounded_rectangle((1160, 140, 1835, 795), 20, fill="#060c18", outline="#1e3150", width=2)
-    d.text((1195, 172), f"PUBLIC SOURCE: {source_name}", font=_font(20), fill=dim, anchor="lt")
+    d.text((1195, 168), f"PUBLIC SOURCE: {source_name}", font=_font(19), fill=dim, anchor="lt")
 
     # Bottom broadcast lower-third caption strip
     d.rounded_rectangle((80, 845, WIDTH - 80, 1005), 16, fill="#050914", outline="#1f2f4d", width=2)
@@ -195,16 +135,17 @@ def _draw_static_chapter_base(
 def _draw_dynamic_right_panel(
     d: ImageDraw.ImageDraw,
     genre: str,
-    ch_idx: int,
+    beat_idx: int,
     global_progress: float,
 ) -> None:
     _, accent, secondary, dim, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
-    cx, cy = 1498, 478
+    cx, cy = 1498, 495
+    mode = (beat_idx // 2) % 3
 
-    if genre == "history":
+    if genre == "history" or mode == 1:
         for r_idx, radius in enumerate((215, 155, 95)):
             d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#3a2c1d", width=3)
-            ang = global_progress * math.pi * (2.5 if r_idx % 2 == 0 else -2.5) + ch_idx
+            ang = global_progress * math.pi * (3.0 if r_idx % 2 == 0 else -3.0) + beat_idx
             d.line(
                 (cx - radius * math.cos(ang), cy - radius * math.sin(ang), cx + radius * math.cos(ang), cy + radius * math.sin(ang)),
                 fill=secondary if r_idx == 1 else accent,
@@ -213,16 +154,24 @@ def _draw_dynamic_right_panel(
         for tick in range(12):
             a = tick * math.pi / 6
             tx, ty = cx + 215 * math.cos(a), cy + 215 * math.sin(a)
-            d.ellipse((tx - 7, ty - 7, tx + 7, ty + 7), fill=accent if tick <= (ch_idx * 2) % 12 else dim)
+            d.ellipse((tx - 7, ty - 7, tx + 7, ty + 7), fill=accent if tick <= (beat_idx % 12) else dim)
         return
 
-    # Geopolitics / Current Affairs strategic radar & linked nodes
+    if mode == 2:
+        # Telemetry wave + comparative bar metrics
+        for bar_i in range(7):
+            bx = 1230 + bar_i * 78
+            bh = int(90 + 180 * abs(math.sin(global_progress * 8 + bar_i * 0.7)))
+            d.rounded_rectangle((bx, 690 - bh, bx + 48, 690), 8, fill=accent if bar_i == beat_idx % 7 else "#1f3a5f")
+        return
+
+    # Strategic radar & linked geopolitical nodes
     for radius in (225, 160, 95):
         d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#1a304d", width=2)
     d.line((cx - 245, cy, cx + 245, cy), fill="#162842", width=2)
     d.line((cx, cy - 245, cx, cy + 245), fill="#162842", width=2)
 
-    sweep = global_progress * 6.28 * 4.0
+    sweep = global_progress * 6.28 * 4.5
     d.line((cx, cy, cx + 225 * math.cos(sweep), cy + 225 * math.sin(sweep)), fill=accent, width=4)
 
     nodes = [
@@ -232,7 +181,7 @@ def _draw_dynamic_right_panel(
     for idx_a, p1 in enumerate(nodes):
         for p2 in nodes[idx_a + 1 :]:
             d.line((p1, p2), fill="#173352", width=2)
-    active = ch_idx % len(nodes)
+    active = beat_idx % len(nodes)
     for k, (nx, ny) in enumerate(nodes):
         col = secondary if k == active else (accent if k == (active + 2) % len(nodes) else "#355375")
         r = 14 if k == active else 8
@@ -241,7 +190,7 @@ def _draw_dynamic_right_panel(
 
 
 def render_longform(package: dict[str, Any], output_path: Path, settings: Settings) -> Path:
-    """Render a 16:9 1920x1080 chaptered documentary MP4 and populate chapter_timestamps."""
+    """Render a 16:9 documentary with gapless continuous chapter speech, Ken Burns photos, and timestamps."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     chapters = package.get("chapters") or []
     if not chapters:
@@ -251,60 +200,63 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
     genre = str(package.get("genre", "geopolitics")).lower()
     _, accent, _, _, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
 
-    # Break each chapter into crisp 7-word lower-third beats while preserving chapter ownership
-    beat_records: list[tuple[int, dict[str, Any], str, int]] = []
-    for ch_idx, ch in enumerate(chapters):
-        sentences = re.split(r"(?<=[.!?])\s+", str(ch["narration"]).strip())
-        ch_beats: list[str] = []
-        for sent in sentences:
-            words = sent.split()
-            ch_beats.extend(" ".join(words[i : i + 7]) for i in range(0, len(words), 7))
-        if not ch_beats:
-            ch_beats = [ch["chapter_title"]]
-        total_ch_beats = len(ch_beats)
-        for b_idx, beat_text in enumerate(ch_beats):
-            bullet_idx = int((b_idx / max(1, total_ch_beats)) * len(ch.get("on_screen_bullets") or [1]))
-            beat_records.append((ch_idx, ch, beat_text, bullet_idx))
-
-    lines = [rec[2] for rec in beat_records]
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
-        _synthesize_segments(lines, root, ffmpeg, voice=voice)
 
-        counts: list[int] = []
+        # Fetch public Wikimedia visuals for the documentary and its chapters
+        queries = [str(package.get("topic", "")), str(package.get("title", ""))]
+        queries.extend(str(ch.get("chapter_title", "")) for ch in chapters[:4])
+        img_paths = fetch_public_visuals(queries, root / "media", target_width=645, target_height=565, max_images=8)
+        stage_images: list[Image.Image] = []
+        for p in img_paths:
+            with Image.open(p) as im:
+                stage_images.append(im.copy())
+
+        # Synthesize ONE continuous gapless WAV per chapter so every full sentence flows naturally
+        all_beats: list[tuple[int, dict[str, Any], TimedBeat, int]] = []
+        chapter_wavs: list[Path] = []
         chapter_start_frames: dict[int, int] = {}
         running_frames = 0
-        with wave.open(str(root / "voice.wav"), "wb") as dest:
-            for i, (ch_idx, _ch, _line, _b_idx) in enumerate(beat_records):
-                if ch_idx not in chapter_start_frames:
-                    chapter_start_frames[ch_idx] = running_frames
-                with wave.open(str(root / f"{i}.wav"), "rb") as src:
-                    rate = src.getframerate()
-                    if i == 0:
-                        dest.setparams(src.getparams())
-                    count = math.ceil(src.getnframes() * FPS / rate)
-                    counts.append(count)
-                    running_frames += count
-                    padding = round(count * rate / FPS) - src.getnframes()
-                    raw = src.readframes(src.getnframes())
-                    if padding > 0:
-                        raw += bytes(padding * src.getsampwidth() * src.getnchannels())
-                    elif padding < 0:
-                        trim_bytes = abs(padding) * src.getsampwidth() * src.getnchannels()
-                        raw = raw[:-trim_bytes] if trim_bytes < len(raw) else raw
-                    dest.writeframes(raw)
 
-        # Populate exact clickable YouTube chapter timestamps
-        timestamps = [
+        for ch_idx, ch in enumerate(chapters):
+            ch_dir = root / f"ch_{ch_idx:02d}"
+            ch_dir.mkdir(parents=True, exist_ok=True)
+            ch_wav, ch_beats, _ = synthesize_continuous_speech(
+                full_text=str(ch["narration"]).strip(),
+                root=ch_dir,
+                ffmpeg=ffmpeg,
+                voice=voice,
+                rate="+2%",
+                fps=FPS,
+                words_per_beat=7,
+                out_wav_name="chapter.wav",
+            )
+            chapter_wavs.append(ch_wav)
+            chapter_start_frames[ch_idx] = running_frames
+            num_bullets = max(1, len(ch.get("on_screen_bullets") or []))
+            for b_idx, beat in enumerate(ch_beats):
+                bullet_idx = int((b_idx / max(1, len(ch_beats))) * num_bullets)
+                all_beats.append((ch_idx, ch, beat, bullet_idx))
+                running_frames += beat.frame_count
+
+        # Concatenate continuous chapter WAVs seamlessly
+        combined_wav = root / "voice.wav"
+        with wave.open(str(combined_wav), "wb") as dest:
+            for idx_w, cw in enumerate(chapter_wavs):
+                with wave.open(str(cw), "rb") as src:
+                    if idx_w == 0:
+                        dest.setparams(src.getparams())
+                    dest.writeframes(src.readframes(src.getnframes()))
+
+        package["chapter_timestamps"] = [
             f"{_fmt_chapter_ts(chapter_start_frames.get(idx, 0) / FPS)} {ch['chapter_title']}"
             for idx, ch in enumerate(chapters)
         ]
-        package["chapter_timestamps"] = timestamps
 
-        total_frames = max(1, sum(counts))
+        total_frames = max(1, running_frames)
         audio_filter = (
             "aevalsrc='0.35*sin(2*PI*98*t)+0.25*sin(2*PI*146.83*t)+0.15*sin(2*PI*196*t)':s=48000:c=mono,"
             "lowpass=f=320,volume=0.04[bgm];"
@@ -326,7 +278,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             "-i",
             "-",
             "-i",
-            "voice.wav",
+            str(combined_wav),
             "-filter_complex",
             audio_filter,
             "-map",
@@ -355,12 +307,22 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
 
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
             frame = 0
-            for (ch_idx, ch, beat_text, bullet_idx), count in zip(beat_records, counts):
-                base = _draw_static_chapter_base(package, ch, len(chapters), beat_text, bullet_idx)
-                for _j in range(count):
+            for global_beat_idx, (ch_idx, ch, beat, bullet_idx) in enumerate(all_beats):
+                base = _draw_static_chapter_base(package, ch, len(chapters), beat.text, bullet_idx)
+                photo_slot = global_beat_idx // 3
+                use_photo = bool(stage_images) and (photo_slot % 3 != 2)
+                active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+
+                for j in range(beat.frame_count):
                     image = base.copy()
                     d = ImageDraw.Draw(image)
-                    _draw_dynamic_right_panel(d, genre, ch_idx, frame / total_frames)
+                    local_progress = j / max(1, beat.frame_count)
+                    if active_img is not None:
+                        kb = ken_burns_crop(active_img, 645, 565, progress=local_progress, variant=photo_slot)
+                        image.paste(kb, (1175, 205))
+                        d.rounded_rectangle((1175, 205, 1820, 770), 10, outline=accent, width=2)
+                    else:
+                        _draw_dynamic_right_panel(d, genre, global_beat_idx, frame / total_frames)
                     frame += 1
                     d.line((80, 1038, 80 + (WIDTH - 160) * frame / total_frames, 1038), fill=accent, width=8)
                     buf = io.BytesIO()

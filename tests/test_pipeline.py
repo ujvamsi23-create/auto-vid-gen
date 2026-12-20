@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
 from src.longform_renderer import _fmt_chapter_ts
+from src.media_utils import _group_word_boundaries, ken_burns_crop
 from src.news_scraper import PublicNewsScraper, extract_article_paragraphs
 from src.notifier import Notifier
 from src.preview import _theme_for_story, _voice_for_genre
@@ -249,6 +250,22 @@ class TestHistoryAndValidation(unittest.TestCase):
             "narration": "Every day, massive container vessels cross an elevated freshwater lake between two oceans using gravity-fed chambers.",
         }
         validate_package_safety(safe_pkg, source_facts=source)
+
+    def test_gapless_word_boundaries_and_ken_burns(self) -> None:
+        from PIL import Image
+
+        words = [("One", 0.1, 0.4), ("two", 0.45, 0.8), ("three", 0.85, 1.2), ("four", 1.25, 1.6), ("five", 1.65, 2.0)]
+        beats = _group_word_boundaries(words, total_duration=2.4, words_per_beat=2)
+        self.assertEqual(len(beats), 3)
+        self.assertEqual(beats[0][1], 0.0)
+        self.assertEqual(beats[0][2], beats[1][1])
+        self.assertEqual(beats[1][2], beats[2][1])
+        self.assertEqual(beats[2][2], 2.4)
+
+        oversized = Image.new("RGB", (1060, 650), "#102030")
+        for variant in range(4):
+            cropped = ken_burns_crop(oversized, 896, 556, progress=0.5, variant=variant)
+            self.assertEqual(cropped.size, (896, 556))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-"""Windows vertical video renderer with natural neural TTS, ambient audio bed, and genre visuals."""
-import asyncio
+"""Windows vertical video renderer with gapless continuous neural TTS, ambient bed, and changing visuals."""
+import io
 import json
 import math
 import os
@@ -8,11 +8,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import wave
 from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+from src.media_utils import fetch_public_visuals, ken_burns_crop, synthesize_continuous_speech
+
 
 LINES = [
     "Can you find thirteen in four guesses?",
@@ -56,21 +58,6 @@ AMBIENT_FREQS = {
     "psychology": (138.59, 207.65, 277.18),
     "explainer": (110.0, 164.81, 220.0),
 }
-
-SPEECH = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$v = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$v.Rate = 1
-$i = 0
-foreach ($line in (Get-Content -Raw -Encoding UTF8 lines.json | ConvertFrom-Json)) {
-    $v.SetOutputToWaveFile((Join-Path $pwd "$i.wav"))
-    $v.Speak([string]$line)
-    $v.SetOutputToNull()
-    $i++
-}
-$v.Dispose()
-"""
 
 
 def _theme_for_story(story: dict) -> tuple[str, str, str, str, str]:
@@ -125,6 +112,10 @@ def card(title, caption, idx, total, example, story=None):
         for y in range(730, 1200, 36):
             for x in range(90, 975, 36):
                 d.ellipse((x, y, x + 3, y + 3), fill="#234050")
+    else:
+        # Clean framed stage for dynamic Ken Burns images & multi-mode overlays
+        d.rounded_rectangle((86, 656, 994, 1224), 22, fill="#050a14", outline="#243856", width=3)
+
     size = 64
     while size > 26 and (
         len(wrap(caption, size)) > 4
@@ -139,20 +130,21 @@ def card(title, caption, idx, total, example, story=None):
 
 def animate(d, idx, t, example, story=None, global_progress=0.0):
     if not example:
-        genre = str((story or {}).get("genre", "explainer")).strip().lower()
         bg, accent, secondary, dim, _ = _theme_for_story(story or {})
-        cx, cy = 540, 945
+        cx, cy = 540, 940
+        # Rotate visual motif every scene/beat so the screen constantly shifts even without photos
+        scene_mode = (idx // 2) % 5
 
-        if genre == "sci-fi":
+        if scene_mode == 0:
             # Starfield + rotating orbital telemetry rings
             for k in range(28):
-                sx = 110 + ((k * 137) % 860)
-                sy = 710 + ((k * 97) % 470)
+                sx = 120 + ((k * 137 + idx * 19) % 840)
+                sy = 690 + ((k * 97 + idx * 13) % 500)
                 r = 2 + ((k + idx) % 3)
                 d.ellipse((sx - r, sy - r, sx + r, sy + r), fill=dim if k % 2 else accent)
             for ring_idx, radius in enumerate((195, 135, 72)):
                 d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#26405c", width=3)
-                ang = (global_progress * 6.28 * (1 + ring_idx * 0.5)) + ring_idx
+                ang = (global_progress * 6.28 * (1.2 + ring_idx * 0.5)) + ring_idx
                 px = cx + radius * math.cos(ang)
                 py = cy + radius * math.sin(ang)
                 col = accent if ring_idx % 2 == 0 else secondary
@@ -160,26 +152,26 @@ def animate(d, idx, t, example, story=None, global_progress=0.0):
             d.ellipse((cx - 18, cy - 18, cx + 18, cy + 18), fill=accent)
             return
 
-        if genre == "mystery":
-            # Sweeping radar rings & anomaly beacon
+        if scene_mode == 1:
+            # Sweeping radar & pulsing anomaly beacons
             for radius in (210, 150, 90):
-                d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#2f2247", width=3)
-            sweep = global_progress * 6.28 * 3.0
+                d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#283552", width=3)
+            sweep = global_progress * 6.28 * 4.0
             d.line((cx, cy, cx + 210 * math.cos(sweep), cy + 210 * math.sin(sweep)), fill=accent, width=5)
-            pulse = 18 + int(22 * abs(math.sin(t * math.pi * 2)))
+            pulse = 18 + int(24 * abs(math.sin(t * math.pi * 2)))
             d.ellipse((cx - pulse, cy - pulse, cx + pulse, cy + pulse), outline=secondary, width=4)
             for k in range(6):
                 a = k * math.pi / 3 + 0.4
                 bx = cx + 150 * math.cos(a)
                 by = cy + 150 * math.sin(a)
-                d.ellipse((bx - 7, by - 7, bx + 7, by + 7), fill=accent if k == idx % 6 else dim)
+                d.ellipse((bx - 8, by - 8, bx + 8, by + 8), fill=accent if k == idx % 6 else dim)
             return
 
-        if genre == "history":
-            # Astrolabe / timeline rings
+        if scene_mode == 2:
+            # Astrolabe / rotating timeline dial
             for r_idx, radius in enumerate((205, 145, 85)):
-                d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#3f3122", width=4)
-                a = global_progress * math.pi * (2 if r_idx % 2 == 0 else -2)
+                d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline="#3a3248", width=4)
+                a = global_progress * math.pi * (3 if r_idx % 2 == 0 else -3)
                 d.line(
                     (cx - radius * math.cos(a), cy - radius * math.sin(a), cx + radius * math.cos(a), cy + radius * math.sin(a)),
                     fill=secondary if r_idx else accent,
@@ -187,39 +179,26 @@ def animate(d, idx, t, example, story=None, global_progress=0.0):
                 )
             for tick in range(12):
                 a = tick * math.pi / 6
-                d.ellipse(
-                    (cx + 205 * math.cos(a) - 6, cy + 205 * math.sin(a) - 6, cx + 205 * math.cos(a) + 6, cy + 205 * math.sin(a) + 6),
-                    fill=accent if tick <= (idx % 12) else "#3f3122",
-                )
+                tx, ty = cx + 205 * math.cos(a), cy + 205 * math.sin(a)
+                d.ellipse((tx - 6, ty - 6, tx + 6, ty + 6), fill=accent if tick <= (idx % 12) else dim)
             return
 
-        if genre == "cosmos":
-            # Gravitational wave curves + orbiting bodies
+        if scene_mode == 3:
+            # Multi-wave frequency interference & orbiting pulse
             for wave_idx in range(3):
                 pts = []
-                for x in range(100, 981, 20):
-                    y = cy + (wave_idx - 1) * 55 + 48 * math.sin((x * 0.015) + global_progress * 10 + wave_idx)
+                for x in range(120, 961, 20):
+                    y = cy + (wave_idx - 1) * 58 + 52 * math.sin((x * 0.016) + global_progress * 12 + wave_idx)
                     pts.append((x, y))
                 d.line(pts, fill=accent if wave_idx == 1 else secondary, width=4)
-            orb_x = cx + 240 * math.cos(global_progress * 6.28 * 2)
-            orb_y = cy + 95 * math.sin(global_progress * 6.28 * 2)
+            orb_x = cx + 240 * math.cos(global_progress * 6.28 * 2.5)
+            orb_y = cy + 95 * math.sin(global_progress * 6.28 * 2.5)
             d.ellipse((orb_x - 16, orb_y - 16, orb_x + 16, orb_y + 16), fill=WHITE)
             return
 
-        if genre == "psychology":
-            # Dual harmonic focus waves
-            for phase, col in ((0.0, accent), (1.57, secondary)):
-                pts = []
-                for x in range(110, 971, 18):
-                    amp = 135 * math.sin((x - 110) / 860 * math.pi)
-                    y = cy + amp * math.sin((x * 0.022) + global_progress * 9 + phase)
-                    pts.append((x, y))
-                d.line(pts, fill=col, width=5)
-            return
-
-        # Default / future-tech: animated neural mesh
+        # scene_mode == 4: Dynamic neural / geometric constellation mesh
         nodes = [
-            (cx + int(220 * math.cos(k * math.pi / 4 + global_progress * 2)), cy + int(170 * math.sin(k * math.pi / 4 + global_progress * 2)))
+            (cx + int(230 * math.cos(k * math.pi / 4 + global_progress * 3)), cy + int(175 * math.sin(k * math.pi / 4 + global_progress * 3)))
             for k in range(8)
         ]
         for i, p1 in enumerate(nodes):
@@ -238,7 +217,7 @@ def animate(d, idx, t, example, story=None, global_progress=0.0):
         (1, 15, 8, "01     8 < 13"), (9, 15, 12, "02     12 < 13"),
         (13, 15, 14, "03     14 > 13"), (13, 13, 13, "04     MATCH"),
         (13, 13, 13, "BINARY SEARCH"),
-    ][idx]
+    ][min(idx, 6)]
     d.text((90, 693), label, fill=MINT, font=font(44))
     for n in range(1, 16):
         alive = lo <= n <= hi
@@ -338,93 +317,46 @@ def draw_example(d, text, progress):
     return True
 
 
-async def _edge_synth_batch(lines: list[str], root: Path, voice: str, rate: str) -> None:
-    import edge_tts
-
-    sem = asyncio.Semaphore(4)
-
-    async def _one(idx: int, text: str) -> None:
-        async with sem:
-            out_mp3 = root / f"{idx}.mp3"
-            comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-            await comm.save(str(out_mp3))
-
-    await asyncio.gather(*(_one(i, line) for i, line in enumerate(lines)))
-
-
-def _synthesize_lines(lines: list[str], root: Path, ffmpeg: str, genre: str) -> None:
-    tts_engine = os.getenv("TTS_ENGINE", "edge").strip().lower()
-    if tts_engine != "windows":
-        try:
-            voice, rate = _voice_for_genre(genre)
-            asyncio.run(_edge_synth_batch(lines, root, voice, rate))
-            for i in range(len(lines)):
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(root / f"{i}.mp3"),
-                        "-ar",
-                        "48000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(root / f"{i}.wav"),
-                    ],
-                    check=True,
-                )
-            return
-        except Exception as exc:
-            print(f"Neural edge-tts unavailable ({exc}); falling back to Windows speech.")
-
-    (root / "lines.json").write_text(json.dumps(lines), encoding="utf-8")
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", SPEECH], cwd=root, check=True)
-
-
 def render(story, output):
-    """Render a narrated MP4 with natural neural voice, ambient synth bed, and genre-themed visuals."""
+    """Render a narrated MP4 with gapless continuous neural speech, ambient bed, and changing visuals."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     example = story == SAMPLE
     genre = str(story.get("genre", "explainer")).strip().lower()
     _, accent, _, _, _ = _theme_for_story(story)
-    lines = LINES if example else []
-    if not example:
-        for sentence in re.split(r"(?<=[.!?])\s+", story["narration"].strip()):
-            words = sentence.split()
-            lines.extend(" ".join(words[i : i + 5]) for i in range(0, len(words), 5))
-    if not lines:
+    full_narration = str(story.get("narration", "")).strip()
+    if not full_narration:
         raise ValueError("Missing narration")
+
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
-        _synthesize_lines(lines, root, ffmpeg, genre)
+        voice, rate = _voice_for_genre(genre)
+        voice_wav, timed_beats, _total_dur = synthesize_continuous_speech(
+            full_text=full_narration,
+            root=root,
+            ffmpeg=ffmpeg,
+            voice=voice,
+            rate=rate,
+            fps=FPS,
+            words_per_beat=5,
+        )
 
-        counts = []
-        with wave.open(str(root / "voice.wav"), "wb") as dest:
-            for i in range(len(lines)):
-                with wave.open(str(root / f"{i}.wav"), "rb") as src:
-                    rate = src.getframerate()
-                    if not i:
-                        dest.setparams(src.getparams())
-                    count = math.ceil(src.getnframes() * FPS / rate)
-                    counts.append(count)
-                    padding = round(count * rate / FPS) - src.getnframes()
-                    raw = src.readframes(src.getnframes())
-                    if padding > 0:
-                        raw += bytes(padding * src.getsampwidth() * src.getnchannels())
-                    elif padding < 0:
-                        trim_bytes = abs(padding) * src.getsampwidth() * src.getnchannels()
-                        raw = raw[:-trim_bytes] if trim_bytes < len(raw) else raw
-                    dest.writeframes(raw)
+        # Fetch public Wikimedia visuals for changing scenes (unless rendering SAMPLE binary search)
+        stage_images: list[Image.Image] = []
+        if not example and not story.get("worked_example"):
+            queries = [
+                str(story.get("topic", "")),
+                str(story.get("title", "")),
+                f"{genre} science technology" if genre in {"sci-fi", "cosmos", "future-tech"} else f"{genre} world history",
+            ]
+            img_paths = fetch_public_visuals(queries, root / "media", target_width=896, target_height=556, max_images=6)
+            for p in img_paths:
+                with Image.open(p) as im:
+                    stage_images.append(im.copy())
 
-        total_frames = max(1, sum(counts))
+        total_frames = max(1, sum(b.frame_count for b in timed_beats))
         f1, f2, f3 = AMBIENT_FREQS.get(genre, AMBIENT_FREQS["explainer"])
-        # Procedural warm low-volume synth bed mixed under neural voiceover
         audio_filter = (
             f"aevalsrc='0.35*sin(2*PI*{f1}*t)+0.25*sin(2*PI*{f2}*t)+0.15*sin(2*PI*{f3}*t)':s=48000:c=mono,"
             "lowpass=f=360,volume=0.045[bgm];"
@@ -432,8 +364,6 @@ def render(story, output):
             "[voice][bgm]amix=inputs=2:duration=first:normalize=0,"
             "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
         )
-
-        import io
 
         cmd = [
             ffmpeg,
@@ -448,7 +378,7 @@ def render(story, output):
             "-i",
             "-",
             "-i",
-            "voice.wav",
+            str(voice_wav),
             "-filter_complex",
             audio_filter,
             "-map",
@@ -474,16 +404,28 @@ def render(story, output):
             "+faststart",
             "preview.mp4",
         ]
+
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
             frame = 0
-            for i, (line, count) in enumerate(zip(lines, counts)):
-                base = card(story["title"], line, i, len(lines), example, story=story)
-                for j in range(count):
+            for i, beat in enumerate(timed_beats):
+                base = card(story["title"], beat.text, i, len(timed_beats), example, story=story)
+                # Switch photo every ~2 beats (~3.5-4.5s) when photos are available; interleave dynamic scenes
+                photo_slot = (i // 2)
+                use_photo = bool(stage_images) and ((i // 2) % 3 != 2)
+                active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+
+                for j in range(beat.frame_count):
                     image = base.copy()
                     d = ImageDraw.Draw(image)
                     global_progress = frame / total_frames
-                    if not draw_example(d, story.get("worked_example", ""), (i + j / count) / len(lines)):
-                        animate(d, i, j / count, example, story=story, global_progress=global_progress)
+                    local_progress = j / max(1, beat.frame_count)
+                    if not draw_example(d, story.get("worked_example", ""), (i + local_progress) / len(timed_beats)):
+                        if active_img is not None:
+                            kb = ken_burns_crop(active_img, 896, 556, progress=local_progress, variant=photo_slot)
+                            image.paste(kb, (92, 662))
+                            d.rounded_rectangle((92, 662, 988, 1218), 12, outline=accent, width=3)
+                        else:
+                            animate(d, i, local_progress, example, story=story, global_progress=global_progress)
                     frame += 1
                     d.line((90, 1630, 90 + 870 * frame / total_frames, 1630), fill=accent, width=8)
                     buffer = io.BytesIO()
