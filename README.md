@@ -115,18 +115,18 @@ sudo systemctl enable --now auto-vid-gen.service
 sudo journalctl -u auto-vid-gen.service -f
 ```
 
-### Option B: `cron` Job (08:00 AM IST Daily)
+### Option B: `cron` Job (08:00 PM IST Daily)
 Edit `crontab -e`:
 ```cron
 CRON_TZ=Asia/Kolkata
-0 8 * * * cd /home/ubuntu/auto-vid-gen && /usr/bin/flock -n /tmp/auto-vid-gen.lock /home/ubuntu/auto-vid-gen/.venv/bin/python main.py --run-once >> logs/cron.log 2>&1
+0 20 * * * cd /home/ubuntu/auto-vid-gen && /usr/bin/flock -n /tmp/auto-vid-gen.lock /home/ubuntu/auto-vid-gen/.venv/bin/python main.py --run-once >> logs/cron.log 2>&1
 ```
 
 ### Option C: Windows Task Scheduler (Daily Autopilot on Windows)
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1 -RunAt "08:00"
+powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1 -RunAt "20:00"
 ```
-This registers `AutoVidGenDaily` to start Ollama if needed and run `python main.py --run-once` daily at `08:00` local time.
+This registers `AutoVidGenDaily` to start Ollama if needed and run `python main.py --run-once` daily at `20:00` (8:00 PM) local time.
 
 ### Research & Monetization Env Keys
 - `RSS_FEED_URLS`: Comma-separated RSS/Atom feeds for trending topic research before scripting.
