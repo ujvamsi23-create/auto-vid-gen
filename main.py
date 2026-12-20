@@ -20,6 +20,8 @@ from src.config import Settings, get_settings
 from src.db import HistoryDB
 from src.healthcheck import run_preflight, summarize_preflight
 from src.logger import setup_logger
+from src.longform_gen import LongformScriptGenerator
+from src.longform_renderer import render_longform
 from src.notifier import Notifier
 from src.script_gen import ScriptGenerator
 from src.uploader import Uploader
@@ -71,12 +73,14 @@ def retry_with_backoff(
 class PipelineRunner:
     """Executes the full end-to-end local video generation and upload workflow."""
 
-    def __init__(self, settings: Settings, skip_upload: bool = False) -> None:
+    def __init__(self, settings: Settings, skip_upload: bool = False, video_format: str = "short") -> None:
         self.settings = settings
         self.skip_upload = skip_upload
+        self.video_format = video_format
         self.logger = setup_logger(settings.logs_dir)
         self.db = HistoryDB(settings.db_path)
         self.script_gen = ScriptGenerator(settings, self.db, self.logger)
+        self.longform_gen = LongformScriptGenerator(settings, self.db, self.logger)
         self.uploader = Uploader(settings, self.logger)
         self.notifier = Notifier(settings, self.logger)
 
@@ -104,46 +108,54 @@ class PipelineRunner:
 
         run_succeeded = False
         try:
-            @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
-            def step_script() -> dict[str, Any]:
-                return self.script_gen.generate_unique_package(run_id)
-
-            package = step_script()
-
-            if self.settings.renderer == "windows":
-                from src.preview import render
-                final_mp4 = render(package, self.settings.output_dir / f"{run_id}.mp4")
-            elif self.settings.renderer == "diffusion":
-                from src.audio_gen import AudioGenerator
-                from src.visual_gen import VisualGenerator
-                from src.video_editor import VideoEditor
-                settings = self.settings
-                self.audio_gen = AudioGenerator(settings, self.logger)
-                self.visual_gen = VisualGenerator(settings, self.logger)
-                self.video_editor = VideoEditor(settings, self.logger)
+            if self.video_format == "longform":
                 @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
-                def step_audio():
-                    return self.audio_gen.generate(package["narration"], work_dir / "audio")
+                def step_longform_script() -> dict[str, Any]:
+                    return self.longform_gen.generate_longform_package(run_id)
 
-                audio_artifacts = step_audio()
-
-                @retry_with_backoff(max_attempts=2, base_delay_sec=10.0, logger_getter=lambda: self.logger)
-                def step_visuals():
-                    return self.visual_gen.generate_scenes(package["scenes"], work_dir / "visuals")
-
-                scene_assets = step_visuals()
-
-                final_mp4 = self.video_editor.render(
-                    run_id=run_id,
-                    assets=scene_assets,
-                    wav_path=audio_artifacts.wav_path,
-                    srt_path=audio_artifacts.srt_path,
-                    audio_duration_sec=audio_artifacts.duration_sec,
-                    work_dir=work_dir / "render",
-                )
-
+                package = step_longform_script()
+                final_mp4 = render_longform(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
             else:
-                raise ValueError("Unknown RENDERER")
+                @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
+                def step_script() -> dict[str, Any]:
+                    return self.script_gen.generate_unique_package(run_id)
+
+                package = step_script()
+
+                if self.settings.renderer == "windows":
+                    from src.preview import render
+                    final_mp4 = render(package, self.settings.output_dir / f"{run_id}.mp4")
+                elif self.settings.renderer == "diffusion":
+                    from src.audio_gen import AudioGenerator
+                    from src.visual_gen import VisualGenerator
+                    from src.video_editor import VideoEditor
+                    settings = self.settings
+                    self.audio_gen = AudioGenerator(settings, self.logger)
+                    self.visual_gen = VisualGenerator(settings, self.logger)
+                    self.video_editor = VideoEditor(settings, self.logger)
+                    @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
+                    def step_audio():
+                        return self.audio_gen.generate(package["narration"], work_dir / "audio")
+
+                    audio_artifacts = step_audio()
+
+                    @retry_with_backoff(max_attempts=2, base_delay_sec=10.0, logger_getter=lambda: self.logger)
+                    def step_visuals():
+                        return self.visual_gen.generate_scenes(package["scenes"], work_dir / "visuals")
+
+                    scene_assets = step_visuals()
+
+                    final_mp4 = self.video_editor.render(
+                        run_id=run_id,
+                        assets=scene_assets,
+                        wav_path=audio_artifacts.wav_path,
+                        srt_path=audio_artifacts.srt_path,
+                        audio_duration_sec=audio_artifacts.duration_sec,
+                        work_dir=work_dir / "render",
+                    )
+
+                else:
+                    raise ValueError("Unknown RENDERER")
             if not final_mp4.is_file() or final_mp4.stat().st_size < 1024:
                 raise ValueError("Missing or empty video")
             (self.settings.data_dir / f"{run_id}.json").write_text(
@@ -245,6 +257,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--serve", action="store_true", help="Start local web control center on http://127.0.0.1:8787.")
     mode.add_argument("--clear-halt", action="store_true", help="Clear manual-review circuit breaker in history.db.")
     parser.add_argument("--skip-upload", action="store_true", help="Render MP4 locally without uploading.")
+    parser.add_argument(
+        "--format",
+        choices=("short", "longform"),
+        default="short",
+        help="Video format: 9:16 short or 16:9 geopolitical/historical longform documentary.",
+    )
     return parser.parse_args(argv)
 
 
@@ -268,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         start_dashboard_server(settings, lambda: PipelineRunner(settings=settings, skip_upload=True))
         return 0
 
-    runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload)
+    runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload, video_format=args.format)
     if args.daemon:
         run_daemon(runner, settings.schedule_time, settings.runs_per_day)
         return 0

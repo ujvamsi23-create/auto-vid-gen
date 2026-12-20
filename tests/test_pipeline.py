@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
+from src.longform_renderer import _fmt_chapter_ts
+from src.news_scraper import PublicNewsScraper, extract_article_paragraphs
 from src.notifier import Notifier
 from src.preview import _theme_for_story, _voice_for_genre
 from src.script_gen import ScriptGenerator
@@ -171,6 +173,49 @@ class TestHistoryAndValidation(unittest.TestCase):
                 voice, _rate = _voice_for_genre(g)
                 self.assertEqual(len(theme), 5)
                 self.assertIn("Neural", voice)
+
+    def test_public_news_scraper_html_and_rss(self) -> None:
+        html_doc = """<html><body><nav>Skip menu</nav>
+        <p>Short.</p>
+        <p>Diplomatic negotiators met in Geneva to finalize a landmark maritime trade corridor agreement affecting global shipping lanes.</p>
+        <script>var secret = 1;</script></body></html>"""
+        paras = extract_article_paragraphs(html_doc)
+        self.assertEqual(len(paras), 1)
+        self.assertIn("maritime trade corridor", paras[0])
+
+        rss = """<rss><channel><item>
+            <title>Summit Opens on Red Sea Shipping</title>
+            <link>https://feeds.bbci.co.uk/news/world-1</link>
+            <description>Leaders review maritime security protocols.</description>
+            <pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate>
+        </item></channel></rss>"""
+        items = PublicNewsScraper.parse_feed_items(rss, "https://feeds.bbci.co.uk/news/world/rss.xml")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["source_name"], "feeds.bbci.co.uk")
+        self.assertEqual(_fmt_chapter_ts(125.4), "02:05")
+
+    @patch("src.uploader.Uploader.upload_youtube_short")
+    @patch("src.uploader.Uploader.upload_instagram_reel")
+    def test_longform_publish_skips_instagram(self, mock_ig: Mock, mock_yt: Mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "doc.mp4"
+            mp4.write_bytes(b"video16x9")
+            mock_yt.return_value = "https://youtube.com/watch?v=doc123"
+            settings = SimpleNamespace(
+                enable_youtube_upload=True,
+                enable_instagram_upload=True,
+                data_dir=Path(tmp),
+            )
+            pkg = {
+                "format": "16:9",
+                "genre": "geopolitics",
+                "title": "The Strait That Moves Global Energy",
+                "description": "Documentary breakdown.",
+                "chapters": [{"chapter_number": 1, "chapter_title": "Overview"}],
+            }
+            report = Uploader(settings, logging.getLogger(__name__)).publish_all(mp4, pkg)
+            self.assertEqual(report.youtube_url, "https://youtube.com/watch?v=doc123")
+            mock_ig.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -71,26 +71,40 @@ class Uploader:
         creds.refresh(Request())
 
         youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        is_longform = package.get("format") == "16:9" or bool(package.get("chapters"))
         raw_title = re.sub(r"[<>]", "", str(package["title"]).strip())
-        title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:87]} #shorts"
-        hashtags = " ".join(str(t) for t in package.get("hashtags", ["#shorts"]))
+        if is_longform:
+            title = raw_title[:95]
+        else:
+            title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:87]} #shorts"
+        hashtags = " ".join(str(t) for t in package.get("hashtags", ["#documentary" if is_longform else "#shorts"]))
         cta = re.sub(r"[<>]", "", str(getattr(self.settings, "monetization_cta", "") or "").strip())
         cta_block = f"\n\n{cta}" if cta else ""
+        chapters_block = ""
+        if package.get("chapter_timestamps"):
+            chapters_block = "\n\nChapters:\n" + "\n".join(str(ts) for ts in package["chapter_timestamps"])
+        source_block = ""
+        if package.get("source_url"):
+            source_block = f"\n\nPrimary Public Source ({package.get('source_name', 'Public Data')}): {package['source_url']}"
         raw_desc = re.sub(r"[<>]", "", str(package["description"]).strip())
         description = (
             f"{raw_desc}"
+            f"{chapters_block}"
+            f"{source_block}"
             f"{cta_block}\n\n"
-            "Disclosure: Created with locally hosted AI animation & voice synthesis.\n\n"
+            "Disclosure: Created with locally hosted AI script & neural voice synthesis grounded in public data.\n\n"
             f"{hashtags}"
         )
         tags = [str(t).lstrip("#") for t in package.get("hashtags", ["shorts"])]
+        genre = str(package.get("genre", "")).lower()
+        category_id = "25" if (is_longform and genre in {"geopolitics", "current_affairs"}) else ("27" if is_longform else "24")
 
         body = {
             "snippet": {
                 "title": title[:95],
                 "description": description[:4900],
                 "tags": tags[:15],
-                "categoryId": "24",  # Entertainment
+                "categoryId": category_id,
             },
             "status": {
                 "privacyStatus": self.settings.youtube_privacy_status,
@@ -206,8 +220,9 @@ class Uploader:
     def publish_all(self, video_path: Path, package: dict[str, Any]) -> PublishReport:
         """Return prior successes on replay. Only retry failures before submission."""
         report = PublishReport(errors=[])
+        is_longform = package.get("format") == "16:9" or bool(package.get("chapters"))
         targets = (("youtube", self.settings.enable_youtube_upload, self.upload_youtube_short),
-                   ("instagram", self.settings.enable_instagram_upload, self.upload_instagram_reel))
+                   ("instagram", self.settings.enable_instagram_upload and not is_longform, self.upload_instagram_reel))
         if not any(enabled for _, enabled, _ in targets):
             return report
         with video_path.open("rb") as video:

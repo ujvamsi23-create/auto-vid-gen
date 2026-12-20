@@ -1,7 +1,10 @@
 param(
     [string]$TaskName = "AutoVidGenDaily",
     [string]$RunAt = "20:00",
-    [int]$RunsPerDay = 30
+    [int]$RunsPerDay = 30,
+    [ValidateSet("short", "longform")]
+    [string]$Format = "short",
+    [switch]$SkipLogonTrigger
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +15,7 @@ if (-not (Test-Path $PythonExe)) {
     $PythonExe = (Get-Command python).Source
 }
 
-$RunnerScript = Join-Path $RepoDir "scripts\run_daily.ps1"
+$RunnerScript = Join-Path $RepoDir "scripts\run_${Format}.ps1"
 $RunnerContent = @"
 `$ErrorActionPreference = 'Continue'
 Set-Location '$RepoDir'
@@ -49,7 +52,7 @@ try {
         }
     }
 
-    & '$PythonExe' main.py --run-once *>> 'logs\scheduler.log'
+    & '$PythonExe' main.py --run-once --format $Format *>> 'logs\scheduler.log'
     Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
 } finally {
     [void][AutoVidGen.Win32Power]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16))
@@ -68,8 +71,12 @@ if ($RunsPerDay -gt 1) {
     $ScheduleDesc = "daily at $RunAt"
 }
 
-$LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$LogonTrigger.Delay = "PT1M"
+$Triggers = @($ScheduleTrigger)
+if (-not $SkipLogonTrigger) {
+    $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $LogonTrigger.Delay = "PT1M"
+    $Triggers += $LogonTrigger
+}
 
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -77,8 +84,8 @@ $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -RunOnlyIfIdle:$false `
     -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 40)
 
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($ScheduleTrigger, $LogonTrigger) -Settings $Settings -Force | Out-Null
-Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc + AtLogOn for $env:USERNAME)."
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Triggers -Settings $Settings -Force | Out-Null
+Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc)."
 Write-Host "Test immediately with: Start-ScheduledTask -TaskName $TaskName"

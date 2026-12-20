@@ -45,6 +45,12 @@ class Settings:
     scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
     cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)
     rss_feed_urls: str = os.getenv("RSS_FEED_URLS", "")
+    news_feed_urls: str = os.getenv(
+        "NEWS_FEED_URLS",
+        "https://feeds.bbci.co.uk/news/world/rss.xml,https://www.aljazeera.com/xml/rss/all.xml,https://news.un.org/feed/subscribe/en/news/all/rss.xml,https://feeds.npr.org/1004/rss.xml",
+    )
+    longform_chapters: int = int(os.getenv("LONGFORM_CHAPTERS", "6"))
+    longform_voice: str = os.getenv("LONGFORM_VOICE", "en-GB-RyanNeural").strip()
     monetization_cta: str = os.getenv("MONETIZATION_CTA", "")
     alert_webhook_url: str = os.getenv("ALERT_WEBHOOK_URL", "")
 
