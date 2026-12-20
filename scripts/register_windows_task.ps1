@@ -1,9 +1,9 @@
-$ErrorActionPreference = "Stop"
-
 param(
     [string]$TaskName = "AutoVidGenDaily",
     [string]$RunAt = "08:00"
 )
+
+$ErrorActionPreference = "Stop"
 
 $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PythonExe = Join-Path $RepoDir ".venv\Scripts\python.exe"
