@@ -55,7 +55,7 @@ class SeedIngestor:
         collected: list[str] = []
         for url in urls:
             try:
-                resp = requests.get(url, timeout=10, headers={"User-Agent": "auto-vid-gen/1.0"})
+                resp = requests.get(url, timeout=4, headers={"User-Agent": "auto-vid-gen/1.0"})
                 resp.raise_for_status()
                 parsed = self.parse_rss_xml(resp.text, limit=limit_per_feed)
                 collected.extend(parsed)

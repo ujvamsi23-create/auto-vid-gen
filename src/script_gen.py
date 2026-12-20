@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
 from typing import Any
 
 import requests
@@ -190,12 +192,28 @@ class ScriptGenerator:
             "keep_alive": 0,
             "options": {
                 "temperature": 0.55,
-                "num_ctx": 4096,
+                "num_ctx": 2048,
+                "num_predict": 900,
             },
         }
         if self.settings.ollama_model.lower().startswith("qwen3"):
             payload["think"] = False
-        response = requests.post(url, json=payload, timeout=self.settings.ollama_timeout_sec)
+
+        done_event = threading.Event()
+        started = time.monotonic()
+
+        def _heartbeat() -> None:
+            while not done_event.wait(15.0):
+                elapsed = int(time.monotonic() - started)
+                self.logger.info("Still generating script via %s (%ds elapsed)...", self.settings.ollama_model, elapsed)
+
+        ticker = threading.Thread(target=_heartbeat, daemon=True)
+        ticker.start()
+        try:
+            response = requests.post(url, json=payload, timeout=self.settings.ollama_timeout_sec)
+        finally:
+            done_event.set()
+            ticker.join(timeout=0.5)
         response.raise_for_status()
         data = response.json()
         if "response" not in data:
@@ -224,7 +242,7 @@ Niche: {self.settings.niche}
 Language & Tone: {self.settings.language}, punchy, cinematic, accessible.
 Target duration: {seconds} seconds across exactly {self.settings.scene_count} distinct scenes ({per_scene}s each).
 Narration length: {2*seconds} to {int(2.5*seconds)} words total. Open in the first 3 seconds with a sharp curiosity hook and end with a concise question to boost comments.
-Maintain strict visual consistency by defining a reusable "character_anchor" description and repeating it verbatim inside every scene's "visual_prompt", while making every scene's camera angle or step visually distinct.
+Maintain strict visual consistency by defining a concise "character_anchor" description (under 15 words), and keep each scene's "visual_prompt" concise (6-12 words describing a distinct camera angle or diagram step; the pipeline prepends character_anchor automatically).
 {seeds_block}
 Do NOT repeat or closely resemble any of these previously covered topics:
 {avoid_block}
@@ -241,7 +259,7 @@ Return strict JSON with this exact structure:
     {{
       "scene_number": 1,
       "duration_seconds": {per_scene},
-      "visual_prompt": "must contain character_anchor verbatim + vertical 9:16 composition + camera angle",
+      "visual_prompt": "concise 6-12 word unique shot/diagram angle (vertical 9:16)",
       "motion_hint": "subtle single-subject or camera motion (e.g. slow push-in)"
     }}
   ]
