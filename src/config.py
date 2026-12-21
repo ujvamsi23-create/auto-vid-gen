@@ -55,7 +55,7 @@ class Settings:
     alert_webhook_url: str = os.getenv("ALERT_WEBHOOK_URL", "")
 
     # Ollama (Local LLM)
-    ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
     ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "360"))
 

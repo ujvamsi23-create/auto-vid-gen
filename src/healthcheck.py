@@ -64,8 +64,9 @@ def run_preflight(settings: Settings) -> list[CheckResult]:
     )
 
     # Check local Ollama API reachability
+    ollama_url = settings.ollama_base_url.replace("://localhost:", "://127.0.0.1:")
     try:
-        resp = requests.get(f"{settings.ollama_base_url}/api/tags", timeout=3)
+        resp = requests.get(f"{ollama_url}/api/tags", timeout=15)
         resp.raise_for_status()
         models = [m.get("name", "") for m in resp.json().get("models", [])]
         has_model = any(m in (settings.ollama_model, settings.ollama_model + ":latest") for m in models)

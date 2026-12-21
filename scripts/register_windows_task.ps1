@@ -30,22 +30,26 @@ Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uin
 try {
     `$ollamaUp = `$false
     try {
-        Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 3 | Out-Null
+        Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 15 | Out-Null
         `$ollamaUp = `$true
     } catch {
         `$ollamaUp = `$false
     }
 
     if (-not `$ollamaUp) {
-        Get-Process | Where-Object { `$_.ProcessName -match '^ollama' } | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
+        # Only reset a wedged listener bound specifically to port 11434; never disturb isolated lab Ollama ports
+        `$portListener = Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (`$portListener -and `$portListener.OwningProcess) {
+            Stop-Process -Id `$portListener.OwningProcess -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
         `$ollama = Join-Path `$env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
         if (Test-Path `$ollama) {
             Start-Process `$ollama -ArgumentList 'serve' -WindowStyle Hidden
             for (`$i = 0; `$i -lt 10; `$i++) {
                 Start-Sleep -Seconds 2
                 try {
-                    Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 | Out-Null
+                    Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 | Out-Null
                     break
                 } catch {}
             }
@@ -85,7 +89,7 @@ $Settings = New-ScheduledTaskSettingsSet `
     -WakeToRun `
     -RunOnlyIfIdle:$false `
     -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 40)
+    -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Triggers -Settings $Settings -Force | Out-Null
 Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc)."
