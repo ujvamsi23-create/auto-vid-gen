@@ -19,8 +19,9 @@ BLOCKED_TOPICS_PATTERN = re.compile(
     r"protest(?:s|ers|ing)?|demonstrat(?:ion|ions|ors)|riot(?:s|ing)?|clash(?:es|ing)?|"
     r"militia|militant|hezbollah|hamas|houthi|taliban|isis|al[- ]qaeda|insurgent|rebel(?:s|lion)?|"
     r"invasion|troops|combat|artillery|missile|shelling|siege|frontline|military|warfare|drone\s+strike|ceasefire|hostilities|"
+    r"drugs?|addiction|narcotics?|smuggl(?:ing|er|ers)|trafficking|overdose|contraband|weapon(?:s|ry)?|crime|criminal|gangs?|"
     r"indicted|indictment|arrested|convicted|bribery|embezzlement|money\s+laundering|"
-    r"corruption\s+scandal|fraud(?:ulent)?|lawsuit|defamation|libel|prosecut(?:or|ion)|jailed|detained|"
+    r"corruption\s+scandal|fraud(?:ulent)?|lawsuit|sue(?:s|d)?|suing|defamation|libel|prosecut(?:or|ion)|jailed|detained|"
     r"extremis[mt]|supremacis[mt]|hate\s+speech|racis[mt]|cartel|"
     r"election\s+(?:rigging|fraud|stolen)|impeach(?:ment)?|"
     r"guaranteed\s+returns?|financial\s+advice|legal\s+advice|medical\s+advice|cures?\s+cancer"
@@ -48,7 +49,6 @@ SAFE_GEOPOLITICS_KEYWORDS = (
     "cable",
     "maritime",
     "geography",
-    "border",
     "summit",
     "agreement",
     "accord",

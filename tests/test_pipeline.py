@@ -222,6 +222,7 @@ class TestHistoryAndValidation(unittest.TestCase):
     def test_safety_filter_blocks_controversy_defamation_and_verbatim_copy(self) -> None:
         self.assertFalse(is_safe_candidate("Airstrike and casualties reported near port"))
         self.assertFalse(is_safe_candidate("Minister indicted in corruption scandal and bribery probe"))
+        self.assertFalse(is_safe_candidate("Drug-carrying drones leave border region gripped by addiction"))
         self.assertTrue(is_safe_candidate("New maritime trade treaty links Asian and European rail corridors"))
 
         bad_pkg = {

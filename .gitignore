@@ -12,6 +12,9 @@ tmp/
 *.png
 *.srt
 *.db
+scripts/run_daily.ps1
+scripts/run_short.ps1
+scripts/run_longform.ps1
 
 .previewdeps/
 .runtime/

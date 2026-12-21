@@ -125,8 +125,8 @@ class Uploader:
                 self.logger.info("YouTube upload progress: %.1f%%", status.progress() * 100.0)
 
         video_id = response["id"]
-        url = f"https://youtube.com/shorts/{video_id}"
-        self.logger.info("YouTube Short published: %s", url)
+        url = f"https://www.youtube.com/watch?v={video_id}" if is_longform else f"https://youtube.com/shorts/{video_id}"
+        self.logger.info("YouTube %s published: %s", "video" if is_longform else "Short", url)
         return url
 
     def upload_instagram_reel(self, video_path: Path, package: dict[str, Any], mark_sending: Callable[[], None] = lambda: None) -> str:
