@@ -158,6 +158,30 @@ class HistoryDB:
                 (status, video_path, youtube_url, instagram_url, error_message, now, run_id),
             )
 
+    def get_published_videos_on_disk(self) -> list[tuple[str, str]]:
+        """Return (run_id, video_path) pairs for videos already published to YouTube."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, COALESCE(video_path, '') AS video_path
+                FROM episodes
+                WHERE status = 'PUBLISHED'
+                  AND COALESCE(youtube_url, '') != ''
+                  AND COALESCE(video_path, '') != ''
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [(row["run_id"], row["video_path"]) for row in rows]
+
+    def clear_video_path(self, run_id: str) -> None:
+        """Clear local video_path once the uploaded MP4 has been removed from disk."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE episodes SET video_path = NULL, updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+
     def is_halted(self) -> bool:
         """Return True if pipeline was halted for manual intervention."""
         with self._connect() as conn:

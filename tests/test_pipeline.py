@@ -28,6 +28,7 @@ from src.preview import _theme_for_story, _voice_for_genre
 from src.safety_filter import SafetyPolicyError, is_safe_candidate, validate_package_safety
 from src.script_gen import ScriptGenerator
 from src.seed_ingestor import SeedIngestor
+from src.storage_cleaner import cleanup_published_videos
 from src.uploader import Uploader
 
 
@@ -295,6 +296,54 @@ class TestHistoryAndValidation(unittest.TestCase):
                 self.assertGreater(w.getnframes(), 48000 * 2)
                 raw = w.readframes(w.getnframes())
             self.assertTrue(any(b != 0 for b in raw))
+
+    def test_cleanup_deletes_only_published_videos_and_stale_uuid_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            tmp_dir = root / "tmp"
+            out_dir.mkdir()
+            tmp_dir.mkdir()
+
+            db = HistoryDB(root / "history.db")
+            pub_id = "11111111-1111-1111-1111-111111111111"
+            fail_id = "22222222-2222-2222-2222-222222222222"
+            db.reserve_episode(pub_id, {"topic": "Topic published", "title": "Published Title"})
+            db.reserve_episode(fail_id, {"topic": "Topic failed upload", "title": "Failed Title"})
+
+            pub_mp4 = out_dir / f"{pub_id}.mp4"
+            fail_mp4 = out_dir / f"{fail_id}.mp4"
+            pub_mp4.write_bytes(b"a" * 4096)
+            fail_mp4.write_bytes(b"b" * 2048)
+
+            db.update_episode(
+                pub_id,
+                status="PUBLISHED",
+                video_path=str(pub_mp4),
+                youtube_url="https://youtube.com/watch?v=ok123",
+            )
+            db.update_episode(
+                fail_id,
+                status="UPLOAD_FAILED",
+                video_path=str(fail_mp4),
+                error_message="quota",
+            )
+
+            stale_uuid = tmp_dir / "33333333-3333-3333-3333-333333333333"
+            stale_uuid.mkdir()
+            (stale_uuid / "frame.bin").write_bytes(b"x" * 1024)
+            lab_dir = tmp_dir / "model-lab"
+            lab_dir.mkdir()
+            (lab_dir / "keep.log").write_text("keep", encoding="utf-8")
+
+            stats = cleanup_published_videos(db=db, output_dir=out_dir, tmp_dir=tmp_dir, stale_tmp_hours=0.0)
+            self.assertEqual(stats.deleted_videos, 1)
+            self.assertEqual(stats.deleted_temp_dirs, 1)
+            self.assertFalse(pub_mp4.exists())
+            self.assertTrue(fail_mp4.exists())
+            self.assertFalse(stale_uuid.exists())
+            self.assertTrue((lab_dir / "keep.log").exists())
+            self.assertEqual(db.get_published_videos_on_disk(), [])
 
 
 if __name__ == "__main__":

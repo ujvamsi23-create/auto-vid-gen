@@ -24,6 +24,7 @@ from src.longform_gen import LongformScriptGenerator
 from src.longform_renderer import render_longform
 from src.notifier import Notifier
 from src.script_gen import ScriptGenerator
+from src.storage_cleaner import cleanup_published_videos, delete_video_file
 from src.uploader import Uploader
 
 
@@ -195,6 +196,15 @@ class PipelineRunner:
                 youtube_url=report.youtube_url,
                 instagram_url=report.instagram_url,
             )
+            if self.settings.cleanup_video_after_upload and report.youtube_url:
+                delete_video_file(final_mp4, self.logger)
+                self.db.clear_video_path(run_id)
+                cleanup_published_videos(
+                    db=self.db,
+                    output_dir=self.settings.output_dir,
+                    tmp_dir=self.settings.tmp_dir,
+                    logger=self.logger,
+                )
             self.notifier.send(
                 f"Published: {package.get('title', run_id)}",
                 f"Topic: {package.get('topic', '')}",

@@ -44,6 +44,7 @@ class Settings:
     target_duration_sec: int = int(os.getenv("TARGET_DURATION_SEC", "60"))
     scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
     cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)
+    cleanup_video_after_upload: bool = _parse_bool(os.getenv("CLEANUP_VIDEO_AFTER_UPLOAD"), True)
     rss_feed_urls: str = os.getenv("RSS_FEED_URLS", "")
     news_feed_urls: str = os.getenv(
         "NEWS_FEED_URLS",

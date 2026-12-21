@@ -2,7 +2,7 @@ param(
     [string]$TaskName = "AutoVidGenDaily",
     [string]$RunAt = "20:00",
     [int]$RunsPerDay = 30,
-    [ValidateSet("short", "longform")]
+    [ValidateSet("short", "longform", "cleanup")]
     [string]$Format = "short",
     [switch]$SkipLogonTrigger
 )
@@ -16,6 +16,15 @@ if (-not (Test-Path $PythonExe)) {
 }
 
 $RunnerScript = Join-Path $RepoDir "scripts\run_${Format}.ps1"
+if ($Format -eq "cleanup") {
+$RunnerContent = @"
+`$ErrorActionPreference = 'Continue'
+Set-Location '$RepoDir'
+New-Item -ItemType Directory -Force -Path 'logs' | Out-Null
+& '$PythonExe' scripts\cleanup_storage.py *>> 'logs\scheduler.log'
+exit `$LASTEXITCODE
+"@
+} else {
 $RunnerContent = @"
 `$ErrorActionPreference = 'Continue'
 Set-Location '$RepoDir'
@@ -63,6 +72,7 @@ try {
 }
 exit `$LASTEXITCODE
 "@
+}
 Set-Content -Path $RunnerScript -Value $RunnerContent -Encoding UTF8
 
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerScript`""
