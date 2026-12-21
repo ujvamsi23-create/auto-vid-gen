@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+import numpy as np
 
 
 USER_AGENT = "ParallaxPulseMediaBot/1.0 (+https://github.com/ujvamsi23-create/auto-vid-gen)"
@@ -36,17 +37,18 @@ class TimedBeat:
     start_sec: float
     end_sec: float
     frame_count: int
+    word_timings: tuple[tuple[str, float, float], ...] = ()
 
 
-def _group_word_boundaries(
+def _group_word_beats(
     words: list[tuple[str, float, float]],
     total_duration: float,
     words_per_beat: int,
-) -> list[tuple[str, float, float]]:
-    """Group word-level timestamps into gapless sequential caption intervals."""
+) -> list[tuple[str, float, float, tuple[tuple[str, float, float], ...]]]:
+    """Group word-level timestamps into gapless sequential caption intervals with word timings."""
     if not words:
         return []
-    beats: list[tuple[str, float, float]] = []
+    beats: list[tuple[str, float, float, tuple[tuple[str, float, float], ...]]] = []
     for i in range(0, len(words), words_per_beat):
         chunk = words[i : i + words_per_beat]
         text = " ".join(w[0] for w in chunk)
@@ -55,8 +57,23 @@ def _group_word_boundaries(
             end = words[i + words_per_beat][1]
         else:
             end = total_duration
-        beats.append((text, max(0.0, start), max(start + 0.12, end)))
+        s_clamped = max(0.0, start)
+        e_clamped = max(s_clamped + 0.12, end)
+        w_items = tuple(
+            (w[0], max(s_clamped, float(w[1])), min(e_clamped, max(float(w[2]), float(w[1]) + 0.05)))
+            for w in chunk
+        )
+        beats.append((text, s_clamped, e_clamped, w_items))
     return beats
+
+
+def _group_word_boundaries(
+    words: list[tuple[str, float, float]],
+    total_duration: float,
+    words_per_beat: int,
+) -> list[tuple[str, float, float]]:
+    """Group word-level timestamps into gapless sequential caption intervals."""
+    return [(t, s, e) for t, s, e, _ in _group_word_beats(words, total_duration, words_per_beat)]
 
 
 async def _edge_stream_with_boundaries(
@@ -150,7 +167,7 @@ def synthesize_continuous_speech(
         total_duration = w.getnframes() / float(w.getframerate())
     total_frames = max(1, int(math.ceil(total_duration * fps)))
 
-    raw_beats = _group_word_boundaries(words, total_duration=total_duration, words_per_beat=words_per_beat)
+    raw_beats = _group_word_beats(words, total_duration=total_duration, words_per_beat=words_per_beat)
     if not raw_beats:
         # Proportional fallback when WordBoundary tokens are absent (e.g., offline SAPI5 fallback)
         all_words = full_text.split()
@@ -159,20 +176,31 @@ def synthesize_continuous_speech(
         cursor = 0.0
         for ch in chunks:
             dur = total_duration * (len(ch) / total_chars)
-            raw_beats.append((ch, cursor, cursor + dur))
+            ch_words = ch.split() or [ch]
+            wd = dur / len(ch_words)
+            w_items = tuple((cw, cursor + wi * wd, cursor + (wi + 1) * wd) for wi, cw in enumerate(ch_words))
+            raw_beats.append((ch, cursor, cursor + dur, w_items))
             cursor += dur
 
     # Allocate exact integer frames summing strictly to total_frames (zero drift!)
     timed_beats: list[TimedBeat] = []
     assigned_frames = 0
-    for idx, (b_text, start_s, end_s) in enumerate(raw_beats):
+    for idx, (b_text, start_s, end_s, w_items) in enumerate(raw_beats):
         if idx == len(raw_beats) - 1:
             frames = max(1, total_frames - assigned_frames)
         else:
             target_end_frame = min(total_frames - (len(raw_beats) - 1 - idx), int(round(end_s * fps)))
             frames = max(1, target_end_frame - assigned_frames)
         assigned_frames += frames
-        timed_beats.append(TimedBeat(text=b_text, start_sec=start_s, end_sec=end_s, frame_count=frames))
+        timed_beats.append(
+            TimedBeat(
+                text=b_text,
+                start_sec=start_s,
+                end_sec=end_s,
+                frame_count=frames,
+                word_timings=w_items,
+            )
+        )
 
     return wav_path, timed_beats, total_duration
 
@@ -252,9 +280,10 @@ def ken_burns_crop(
     progress: float,
     variant: int = 0,
 ) -> Image.Image:
-    """Return a smooth zoomed/panned frame from a pre-scaled 1.18x image."""
+    """Return a smooth ease-in-out zoomed/panned frame from a pre-scaled 1.18x image."""
     ow, oh = oversized_img.size
-    t = max(0.0, min(1.0, progress))
+    linear_t = max(0.0, min(1.0, progress))
+    t = 0.5 - 0.5 * math.cos(math.pi * linear_t)
     mode = variant % 4
     if mode == 0:  # Slow zoom in
         zoom = 1.0 + 0.14 * t
@@ -275,3 +304,148 @@ def ken_burns_crop(
     y0 = int((oh - crop_h) * py)
     cropped = oversized_img.crop((x0, y0, x0 + crop_w, y0 + crop_h))
     return cropped.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) != 6:
+        return (10, 20, 38)
+    return int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
+
+
+def create_gradient_backdrop(width: int, height: int, bg_hex: str, accent_hex: str, secondary_hex: str = "") -> Image.Image:
+    """Create a rich atmospheric gradient canvas with subtle radial glow for studio-grade frames."""
+    bg = np.array(_hex_to_rgb(bg_hex), dtype=np.float32)
+    acc = np.array(_hex_to_rgb(accent_hex), dtype=np.float32)
+    sec = np.array(_hex_to_rgb(secondary_hex or accent_hex), dtype=np.float32)
+
+    y_lin = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+    x_lin = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
+
+    # Deep vertical vignette + soft atmospheric color blooms in opposite corners
+    top_glow = np.exp(-(((x_lin - 0.82) ** 2) * 3.8 + ((y_lin - 0.16) ** 2) * 4.2))
+    bottom_glow = np.exp(-(((x_lin - 0.18) ** 2) * 3.2 + ((y_lin - 0.84) ** 2) * 3.6))
+    depth_shade = 0.78 + 0.22 * np.sin(y_lin * math.pi)
+
+    canvas = (
+        bg[None, None, :] * depth_shade[:, :, None]
+        + acc[None, None, :] * (top_glow[:, :, None] * 0.14)
+        + sec[None, None, :] * (bottom_glow[:, :, None] * 0.09)
+    )
+    arr = np.clip(canvas, 0, 255).astype(np.uint8)
+    return Image.fromarray(arr)
+
+
+def blend_crossfade(
+    prev_img: Image.Image | None,
+    curr_img: Image.Image,
+    frame_in_slot: int,
+    transition_frames: int = 8,
+) -> Image.Image:
+    """Smoothly crossfade from previous photo into current photo over transition_frames."""
+    if prev_img is None or prev_img.size != curr_img.size or frame_in_slot >= transition_frames:
+        return curr_img
+    alpha = (frame_in_slot + 1) / float(max(1, transition_frames))
+    return Image.blend(prev_img, curr_img, alpha=alpha)
+
+
+def draw_audio_visualizer(
+    d: ImageDraw.ImageDraw,
+    x0: int,
+    y_mid: int,
+    width: int,
+    bar_count: int,
+    t_sec: float,
+    accent_hex: str,
+    secondary_hex: str,
+    max_half_height: int = 20,
+) -> None:
+    """Draw a sleek animated acoustic waveform strip matching the voice rhythm."""
+    if bar_count <= 0 or width <= 0:
+        return
+    step = width / float(bar_count)
+    bar_w = max(3, int(step * 0.56))
+    for i in range(bar_count):
+        wave_val = 0.5 + 0.5 * math.sin(t_sec * 7.5 + i * 0.65) * math.cos(t_sec * 3.1 - i * 0.32)
+        half_h = max(3, int(3 + (max_half_height - 3) * wave_val))
+        bx = int(x0 + i * step)
+        col = accent_hex if i % 3 != 0 else secondary_hex
+        d.rounded_rectangle((bx, y_mid - half_h, bx + bar_w, y_mid + half_h), max(1, bar_w // 2), fill=col)
+
+
+def draw_karaoke_caption(
+    d: ImageDraw.ImageDraw,
+    beat: TimedBeat,
+    t_sec: float,
+    box_x: int,
+    box_y: int,
+    max_width: int,
+    max_lines: int,
+    start_size: int,
+    min_size: int,
+    line_spacing: float,
+    font_fn,
+    active_hex: str,
+    spoken_hex: str,
+    upcoming_hex: str,
+    center: bool = False,
+) -> None:
+    """Render wrapped caption text with crisp word-by-word karaoke highlighting."""
+    raw_words = beat.text.split()
+    if not raw_words:
+        return
+    if len(beat.word_timings) == len(raw_words):
+        word_items = list(beat.word_timings)
+    else:
+        span = max(0.2, beat.end_sec - beat.start_sec) / len(raw_words)
+        word_items = [(w, beat.start_sec + i * span, beat.start_sec + (i + 1) * span) for i, w in enumerate(raw_words)]
+
+    chosen_size = min_size
+    wrapped_rows: list[list[tuple[str, float, float]]] = []
+    for sz in range(start_size, min_size - 1, -2):
+        f = font_fn(sz)
+        rows: list[list[tuple[str, float, float]]] = []
+        cur_row: list[tuple[str, float, float]] = []
+        cur_text = ""
+        for item in word_items:
+            cand = f"{cur_text} {item[0]}".strip()
+            if cur_row and f.getlength(cand) > max_width:
+                rows.append(cur_row)
+                cur_row = [item]
+                cur_text = item[0]
+            else:
+                cur_row.append(item)
+                cur_text = cand
+        if cur_row:
+            rows.append(cur_row)
+        if len(rows) <= max_lines and all(f.getlength(" ".join(x[0] for x in r)) <= max_width for r in rows):
+            chosen_size = sz
+            wrapped_rows = rows
+            break
+    if not wrapped_rows:
+        wrapped_rows = [word_items]
+
+    f = font_fn(chosen_size)
+    space_w = f.getlength(" ")
+    for li, row in enumerate(wrapped_rows[:max_lines]):
+        row_str = " ".join(w[0] for w in row)
+        row_w = f.getlength(row_str)
+        cursor_x = (box_x + (max_width - row_w) / 2.0) if center else float(box_x)
+        y_pos = box_y + li * chosen_size * line_spacing
+        for wi, (w_txt, ws, we) in enumerate(row):
+            w_width = f.getlength(w_txt)
+            is_active = ws <= t_sec <= we
+            if is_active:
+                color = active_hex
+                d.rounded_rectangle(
+                    (cursor_x - 6, y_pos - 4, cursor_x + w_width + 6, y_pos + chosen_size * 1.12),
+                    8,
+                    outline=active_hex,
+                    width=2,
+                )
+            elif t_sec > we:
+                color = spoken_hex
+            else:
+                color = upcoming_hex
+            d.text((cursor_x, y_pos), w_txt, font=f, fill=color, anchor="lt")
+            cursor_x += w_width + (space_w if wi < len(row) - 1 else 0.0)

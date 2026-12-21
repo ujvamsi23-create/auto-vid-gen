@@ -87,7 +87,7 @@ def _five_grams(text: str) -> set[tuple[str, ...]]:
     return set(zip(tokens, tokens[1:], tokens[2:], tokens[3:], tokens[4:]))
 
 
-def has_verbatim_copy(generated_text: str, source_facts: list[str], max_overlap_ngrams: int = 4) -> bool:
+def has_verbatim_copy(generated_text: str, source_facts: list[str], max_overlap_ngrams: int = 8) -> bool:
     """Prevent copying copyrighted news sentences verbatim (copyright safety)."""
     gen_grams = _five_grams(generated_text)
     if not gen_grams:

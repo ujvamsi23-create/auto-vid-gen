@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import math
 import os
 import shutil
@@ -16,10 +15,20 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from src.config import Settings
-from src.media_utils import TimedBeat, fetch_public_visuals, ken_burns_crop, synthesize_continuous_speech
+from src.media_utils import (
+    TimedBeat,
+    blend_crossfade,
+    create_gradient_backdrop,
+    draw_audio_visualizer,
+    draw_karaoke_caption,
+    fetch_public_visuals,
+    ken_burns_crop,
+    synthesize_continuous_speech,
+)
+from src.music_gen import prepare_background_music
 
 
-FPS = 24
+FPS = 30
 WIDTH = 1920
 HEIGHT = 1080
 
@@ -68,6 +77,8 @@ def _draw_static_chapter_base(
     total_chapters: int,
     caption: str,
     active_bullet_idx: int,
+    draw_caption: bool = True,
+    backdrop: Image.Image | None = None,
 ) -> Image.Image:
     genre = str(package.get("genre", "geopolitics")).lower()
     bg, accent, secondary, dim, genre_label = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
@@ -76,7 +87,7 @@ def _draw_static_chapter_base(
     region = str(chapter.get("region_label") or package.get("region_hint") or "GLOBAL").upper()
     source_name = str(package.get("source_name") or "PUBLIC DATA").upper()
 
-    img = Image.new("RGB", (WIDTH, HEIGHT), bg)
+    img = backdrop.copy() if backdrop is not None else create_gradient_backdrop(WIDTH, HEIGHT, bg, accent, secondary)
     d = ImageDraw.Draw(img)
 
     # Subtle editorial map grid
@@ -85,9 +96,10 @@ def _draw_static_chapter_base(
     for gy in range(110, 830, 120):
         d.line((80, gy, WIDTH - 80, gy), fill="#121d33", width=1)
 
-    # Top header bar
+    # Top broadcast header bar
     d.rectangle((0, 0, WIDTH, 86), fill="#050914")
-    d.text((80, 43), f"{brand}   |   {genre_label}", font=_font(26), fill=accent, anchor="lm")
+    d.rounded_rectangle((72, 20, 440, 66), 16, fill="#0c172b", outline="#1d3557", width=2)
+    d.text((92, 43), f"{brand}   |   {genre_label}", font=_font(24), fill=accent, anchor="lm")
     d.text((WIDTH // 2, 43), f"REGION: {region}", font=_font(24), fill=secondary, anchor="mm")
     d.text((WIDTH - 80, 43), f"CHAPTER {ch_num:02d} / {total_chapters:02d}", font=_font(24), fill=dim, anchor="rm")
     d.line((0, 86, WIDTH, 86), fill="#1f2f4d", width=2)
@@ -106,8 +118,8 @@ def _draw_static_chapter_base(
     bullets = chapter.get("on_screen_bullets") or []
     for b_idx, bullet in enumerate(bullets[:3]):
         is_active = b_idx == (active_bullet_idx % max(1, len(bullets)))
-        card_fill = "#13223b" if is_active else "#0d1628"
-        border_col = accent if is_active else "#1f2e4a"
+        card_fill = "#132442" if is_active else "#0c1526"
+        border_col = accent if is_active else "#1e2e4a"
         card_top = y_cursor
         card_bottom = card_top + 110
         d.rounded_rectangle((85, card_top, 1110, card_bottom), 14, fill=card_fill, outline=border_col, width=2)
@@ -118,15 +130,16 @@ def _draw_static_chapter_base(
         y_cursor = card_bottom + 20
 
     # Right visual stage frame (hosts changing Ken Burns photos + dynamic overlays)
-    d.rounded_rectangle((1160, 140, 1835, 795), 20, fill="#060c18", outline="#1e3150", width=2)
+    d.rounded_rectangle((1160, 140, 1835, 795), 22, fill="#060c18", outline="#233a5e", width=2)
     d.text((1195, 168), f"PUBLIC SOURCE: {source_name}", font=_font(19), fill=dim, anchor="lt")
 
     # Bottom broadcast lower-third caption strip
-    d.rounded_rectangle((80, 845, WIDTH - 80, 1005), 16, fill="#050914", outline="#1f2f4d", width=2)
-    cap_lines = _wrap(caption, 38, WIDTH - 240)
-    cap_y = 892 if len(cap_lines) > 1 else 920
-    for li, cl in enumerate(cap_lines[:2]):
-        d.text((WIDTH // 2, cap_y + li * 48), cl, font=_font(38), fill="#ffffff", anchor="mm")
+    d.rounded_rectangle((80, 845, WIDTH - 80, 1005), 18, fill="#060b16", outline="#223656", width=2)
+    if draw_caption and caption:
+        cap_lines = _wrap(caption, 38, WIDTH - 240)
+        cap_y = 892 if len(cap_lines) > 1 else 920
+        for li, cl in enumerate(cap_lines[:2]):
+            d.text((WIDTH // 2, cap_y + li * 48), cl, font=_font(38), fill="#ffffff", anchor="mm")
 
     d.line((80, 1038, WIDTH - 80, 1038), fill="#1c2b45", width=8)
     return img
@@ -198,7 +211,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
 
     voice = settings.longform_voice or "en-GB-RyanNeural"
     genre = str(package.get("genre", "geopolitics")).lower()
-    _, accent, _, _, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
+    bg, accent, secondary, dim, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
 
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -216,15 +229,16 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 stage_images.append(im.copy())
 
         # Synthesize ONE continuous gapless WAV per chapter so every full sentence flows naturally
-        all_beats: list[tuple[int, dict[str, Any], TimedBeat, int]] = []
+        all_beats: list[tuple[int, dict[str, Any], TimedBeat, int, float]] = []
         chapter_wavs: list[Path] = []
         chapter_start_frames: dict[int, int] = {}
         running_frames = 0
+        running_sec = 0.0
 
         for ch_idx, ch in enumerate(chapters):
             ch_dir = root / f"ch_{ch_idx:02d}"
             ch_dir.mkdir(parents=True, exist_ok=True)
-            ch_wav, ch_beats, _ = synthesize_continuous_speech(
+            ch_wav, ch_beats, ch_dur = synthesize_continuous_speech(
                 full_text=str(ch["narration"]).strip(),
                 root=ch_dir,
                 ffmpeg=ffmpeg,
@@ -239,8 +253,9 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             num_bullets = max(1, len(ch.get("on_screen_bullets") or []))
             for b_idx, beat in enumerate(ch_beats):
                 bullet_idx = int((b_idx / max(1, len(ch_beats))) * num_bullets)
-                all_beats.append((ch_idx, ch, beat, bullet_idx))
+                all_beats.append((ch_idx, ch, beat, bullet_idx, running_sec))
                 running_frames += beat.frame_count
+            running_sec += ch_dur
 
         # Concatenate continuous chapter WAVs seamlessly
         combined_wav = root / "voice.wav"
@@ -257,10 +272,17 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
         ]
 
         total_frames = max(1, running_frames)
+        bgm_wav = prepare_background_music(
+            duration_sec=max(total_frames / float(FPS) + 1.0, 2.0),
+            genre=genre,
+            root=root,
+            ffmpeg=ffmpeg,
+            base_dir=Path(__file__).resolve().parent.parent,
+        )
+        backdrop = create_gradient_backdrop(WIDTH, HEIGHT, bg, accent, secondary)
         audio_filter = (
-            "aevalsrc='0.35*sin(2*PI*98*t)+0.25*sin(2*PI*146.83*t)+0.15*sin(2*PI*196*t)':s=48000:c=mono,"
-            "lowpass=f=320,volume=0.04[bgm];"
-            "[1:a]aresample=48000[voice];"
+            "[1:a]aresample=48000,highpass=f=80,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180[voice];"
+            "[2:a]aresample=48000,volume=0.05[bgm];"
             "[voice][bgm]amix=inputs=2:duration=first:normalize=0,"
             "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
         )
@@ -270,15 +292,21 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             "-loglevel",
             "error",
             "-f",
-            "image2pipe",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{WIDTH}x{HEIGHT}",
             "-framerate",
             str(FPS),
-            "-vcodec",
-            "png",
             "-i",
             "-",
             "-i",
             str(combined_wav),
+            "-i",
+            str(bgm_wav),
             "-filter_complex",
             audio_filter,
             "-map",
@@ -307,27 +335,75 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
 
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
             frame = 0
-            for global_beat_idx, (ch_idx, ch, beat, bullet_idx) in enumerate(all_beats):
-                base = _draw_static_chapter_base(package, ch, len(chapters), beat.text, bullet_idx)
+            last_slot_img: Image.Image | None = None
+            last_photo_slot = -1
+            for global_beat_idx, (ch_idx, ch, beat, bullet_idx, ch_offset_sec) in enumerate(all_beats):
+                base = _draw_static_chapter_base(
+                    package,
+                    ch,
+                    len(chapters),
+                    beat.text,
+                    bullet_idx,
+                    draw_caption=False,
+                    backdrop=backdrop,
+                )
                 photo_slot = global_beat_idx // 3
                 use_photo = bool(stage_images) and (photo_slot % 3 != 2)
                 active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+                if active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None:
+                    prev_for_fade = last_slot_img
+                else:
+                    prev_for_fade = None
 
+                slot_frame = 0
                 for j in range(beat.frame_count):
                     image = base.copy()
                     d = ImageDraw.Draw(image)
+                    t_sec = frame / float(FPS)
+                    beat_t_sec = max(0.0, t_sec - ch_offset_sec)
                     local_progress = j / max(1, beat.frame_count)
                     if active_img is not None:
                         kb = ken_burns_crop(active_img, 645, 565, progress=local_progress, variant=photo_slot)
-                        image.paste(kb, (1175, 205))
-                        d.rounded_rectangle((1175, 205, 1820, 770), 10, outline=accent, width=2)
+                        blended = blend_crossfade(prev_for_fade, kb, frame_in_slot=slot_frame, transition_frames=8)
+                        image.paste(blended, (1175, 205))
+                        d.rounded_rectangle((1175, 205, 1820, 770), 12, outline=accent, width=2)
+                        last_slot_img = blended
+                        last_photo_slot = photo_slot
                     else:
                         _draw_dynamic_right_panel(d, genre, global_beat_idx, frame / total_frames)
+
+                    draw_audio_visualizer(
+                        d,
+                        x0=1610,
+                        y_mid=176,
+                        width=205,
+                        bar_count=18,
+                        t_sec=t_sec,
+                        accent_hex=accent,
+                        secondary_hex=secondary,
+                        max_half_height=11,
+                    )
+                    draw_karaoke_caption(
+                        d,
+                        beat=beat,
+                        t_sec=beat_t_sec,
+                        box_x=130,
+                        box_y=874,
+                        max_width=WIDTH - 260,
+                        max_lines=2,
+                        start_size=38,
+                        min_size=26,
+                        line_spacing=1.24,
+                        font_fn=_font,
+                        active_hex=accent,
+                        spoken_hex="#ffffff",
+                        upcoming_hex=dim,
+                        center=True,
+                    )
                     frame += 1
+                    slot_frame += 1
                     d.line((80, 1038, 80 + (WIDTH - 160) * frame / total_frames, 1038), fill=accent, width=8)
-                    buf = io.BytesIO()
-                    image.save(buf, format="PNG", compress_level=1)
-                    proc.stdin.write(buf.getbuffer())
+                    proc.stdin.write(image.tobytes())
             proc.stdin.close()
             if proc.wait():
                 raise RuntimeError("FFmpeg long-form render failed")

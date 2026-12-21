@@ -6,6 +6,7 @@ import json
 import logging
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,7 +14,14 @@ from unittest.mock import Mock, patch
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
 from src.longform_renderer import _fmt_chapter_ts
-from src.media_utils import _group_word_boundaries, ken_burns_crop
+from src.media_utils import (
+    _group_word_beats,
+    _group_word_boundaries,
+    blend_crossfade,
+    create_gradient_backdrop,
+    ken_burns_crop,
+)
+from src.music_gen import generate_ambient_music
 from src.news_scraper import PublicNewsScraper, extract_article_paragraphs
 from src.notifier import Notifier
 from src.preview import _theme_for_story, _voice_for_genre
@@ -267,6 +275,26 @@ class TestHistoryAndValidation(unittest.TestCase):
         for variant in range(4):
             cropped = ken_burns_crop(oversized, 896, 556, progress=0.5, variant=variant)
             self.assertEqual(cropped.size, (896, 556))
+
+        beats_with_words = _group_word_beats(words, total_duration=2.4, words_per_beat=2)
+        self.assertEqual(len(beats_with_words[0][3]), 2)
+        bg = create_gradient_backdrop(320, 180, "#080f1d", "#38bdf8", "#f59e0b")
+        fg = create_gradient_backdrop(320, 180, "#130f0c", "#fbbf24")
+        self.assertEqual(bg.size, (320, 180))
+        blended = blend_crossfade(bg, fg, frame_in_slot=3, transition_frames=8)
+        self.assertEqual(blended.size, (320, 180))
+
+    def test_ambient_music_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_wav = Path(tmp) / "bgm.wav"
+            generate_ambient_music(duration_sec=3.0, genre="geopolitics", out_wav=out_wav)
+            self.assertTrue(out_wav.exists())
+            with wave.open(str(out_wav), "rb") as w:
+                self.assertEqual(w.getframerate(), 48000)
+                self.assertEqual(w.getnchannels(), 1)
+                self.assertGreater(w.getnframes(), 48000 * 2)
+                raw = w.readframes(w.getnframes())
+            self.assertTrue(any(b != 0 for b in raw))
 
 
 if __name__ == "__main__":

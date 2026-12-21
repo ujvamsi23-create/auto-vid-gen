@@ -1,5 +1,4 @@
 """Windows vertical video renderer with gapless continuous neural TTS, ambient bed, and changing visuals."""
-import io
 import json
 import math
 import os
@@ -13,7 +12,17 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from src.media_utils import fetch_public_visuals, ken_burns_crop, synthesize_continuous_speech
+from src.media_utils import (
+    TimedBeat,
+    blend_crossfade,
+    create_gradient_backdrop,
+    draw_audio_visualizer,
+    draw_karaoke_caption,
+    fetch_public_visuals,
+    ken_burns_crop,
+    synthesize_continuous_speech,
+)
+from src.music_gen import prepare_background_music
 
 
 LINES = [
@@ -26,7 +35,7 @@ LINES = [
     "That's binary search. Every miss cuts the search space at least in half.",
 ]
 SAMPLE = {"title": "Find 13 in\nfour guesses", "narration": " ".join(LINES), "genre": "future-tech"}
-FPS = 24
+FPS = 30
 WHITE, MINT, DIM, BG = "#f6f3eb", "#5bffcb", "#9aafbf", "#081622"
 
 THEMES = {
@@ -47,16 +56,6 @@ VOICE_BY_GENRE = {
     "future-tech": ("en-US-EmmaMultilingualNeural", "+5%"),
     "psychology": ("en-US-ChristopherNeural", "+3%"),
     "explainer": ("en-US-AndrewMultilingualNeural", "+4%"),
-}
-
-AMBIENT_FREQS = {
-    "sci-fi": (110.0, 164.81, 220.0),
-    "mystery": (98.0, 116.54, 146.83),
-    "history": (130.81, 196.0, 261.63),
-    "cosmos": (146.83, 220.0, 293.66),
-    "future-tech": (123.47, 185.0, 246.94),
-    "psychology": (138.59, 207.65, 277.18),
-    "explainer": (110.0, 164.81, 220.0),
 }
 
 
@@ -93,38 +92,42 @@ def wrap(text, size, width=860):
     return lines
 
 
-def card(title, caption, idx, total, example, story=None):
-    bg, accent, _secondary, dim, genre_label = _theme_for_story(story or {})
+def card(title, caption, idx, total, example, story=None, draw_caption=True, backdrop=None):
+    bg, accent, secondary, dim, genre_label = _theme_for_story(story or {})
     brand = os.getenv("CHANNEL_NAME", "Parallax Pulse").strip().upper()
     badge = f"{brand}   /   COMPUTING" if example else f"{brand}   /   {genre_label}"
-    image = Image.new("RGB", (1080, 1920), bg)
+    image = backdrop.copy() if backdrop is not None else create_gradient_backdrop(1080, 1920, bg, accent, secondary)
     d = ImageDraw.Draw(image)
-    d.text((90, 168), badge, font=font(32), fill=accent)
-    d.text((960, 168), f"{idx+1:02} / {total:02}", font=font(32), fill=dim, anchor="ra")
+    d.rounded_rectangle((84, 146, 760, 202), 26, fill="#0b1526", outline="#223654", width=2)
+    d.text((112, 174), badge, font=font(27), fill=accent, anchor="lm")
+    d.text((972, 174), f"{idx+1:02} / {total:02}", font=font(30), fill=dim, anchor="rm")
     rows = [title]
     for size in range(118, 35, -4):
         rows = wrap(title, size, 890)
         if len(rows) * size * 1.2 <= 385 and all(font(size).getlength(r) <= 900 for r in rows):
             break
     for i, row in enumerate(rows):
-        d.text((85, 295 + i * size * 1.16), row, font=font(size), fill=WHITE, anchor="lt")
+        d.text((88, 282 + i * size * 1.15), row, font=font(size), fill=WHITE, anchor="lt")
     if example:
         for y in range(730, 1200, 36):
             for x in range(90, 975, 36):
                 d.ellipse((x, y, x + 3, y + 3), fill="#234050")
     else:
-        # Clean framed stage for dynamic Ken Burns images & multi-mode overlays
-        d.rounded_rectangle((86, 656, 994, 1224), 22, fill="#050a14", outline="#243856", width=3)
+        # Clean glassmorphic framed stage for dynamic Ken Burns images & multi-mode overlays
+        d.rounded_rectangle((82, 650, 998, 1230), 26, fill="#050b16", outline="#284266", width=3)
 
-    size = 64
-    while size > 26 and (
-        len(wrap(caption, size)) > 4
-        or any(font(size).getlength(row) > 860 for row in wrap(caption, size))
-    ):
-        size -= 2
-    for i, row in enumerate(wrap(caption, size)):
-        d.text((90, 1310 + i * size * 1.25), row, font=font(size), fill=WHITE, anchor="lt")
-    d.line((90, 1630, 960, 1630), fill="#304558", width=8)
+    # Glassmorphic caption card behind karaoke subtitles
+    d.rounded_rectangle((72, 1272, 1008, 1602), 24, fill="#07101f", outline="#1e324f", width=2)
+    if draw_caption and caption:
+        size = 60
+        while size > 26 and (
+            len(wrap(caption, size, 850)) > 4
+            or any(font(size).getlength(row) > 850 for row in wrap(caption, size, 850))
+        ):
+            size -= 2
+        for i, row in enumerate(wrap(caption, size, 850)):
+            d.text((104, 1304 + i * size * 1.22), row, font=font(size), fill=WHITE, anchor="lt")
+    d.line((90, 1648, 990, 1648), fill="#263b54", width=8)
     return image
 
 
@@ -318,11 +321,11 @@ def draw_example(d, text, progress):
 
 
 def render(story, output):
-    """Render a narrated MP4 with gapless continuous neural speech, ambient bed, and changing visuals."""
+    """Render a 30 FPS narrated MP4 with gapless speech, real BGM, crossfades, and karaoke captions."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     example = story == SAMPLE
     genre = str(story.get("genre", "explainer")).strip().lower()
-    _, accent, _, _, _ = _theme_for_story(story)
+    bg, accent, secondary, dim, _ = _theme_for_story(story)
     full_narration = str(story.get("narration", "")).strip()
     if not full_narration:
         raise ValueError("Missing narration")
@@ -332,7 +335,7 @@ def render(story, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
         voice, rate = _voice_for_genre(genre)
-        voice_wav, timed_beats, _total_dur = synthesize_continuous_speech(
+        voice_wav, timed_beats, total_dur = synthesize_continuous_speech(
             full_text=full_narration,
             root=root,
             ffmpeg=ffmpeg,
@@ -340,6 +343,13 @@ def render(story, output):
             rate=rate,
             fps=FPS,
             words_per_beat=5,
+        )
+        bgm_wav = prepare_background_music(
+            duration_sec=max(total_dur + 1.0, 2.0),
+            genre=genre,
+            root=root,
+            ffmpeg=ffmpeg,
+            base_dir=Path(__file__).resolve().parent.parent,
         )
 
         # Fetch public Wikimedia visuals for changing scenes (unless rendering SAMPLE binary search)
@@ -355,12 +365,11 @@ def render(story, output):
                 with Image.open(p) as im:
                     stage_images.append(im.copy())
 
+        backdrop = create_gradient_backdrop(1080, 1920, bg, accent, secondary)
         total_frames = max(1, sum(b.frame_count for b in timed_beats))
-        f1, f2, f3 = AMBIENT_FREQS.get(genre, AMBIENT_FREQS["explainer"])
         audio_filter = (
-            f"aevalsrc='0.35*sin(2*PI*{f1}*t)+0.25*sin(2*PI*{f2}*t)+0.15*sin(2*PI*{f3}*t)':s=48000:c=mono,"
-            "lowpass=f=360,volume=0.045[bgm];"
-            "[1:a]aresample=48000[voice];"
+            "[1:a]aresample=48000,highpass=f=80,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180[voice];"
+            "[2:a]aresample=48000,volume=0.055[bgm];"
             "[voice][bgm]amix=inputs=2:duration=first:normalize=0,"
             "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
         )
@@ -370,15 +379,21 @@ def render(story, output):
             "-loglevel",
             "error",
             "-f",
-            "image2pipe",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "1080x1920",
             "-framerate",
             str(FPS),
-            "-vcodec",
-            "png",
             "-i",
             "-",
             "-i",
             str(voice_wav),
+            "-i",
+            str(bgm_wav),
             "-filter_complex",
             audio_filter,
             "-map",
@@ -407,30 +422,76 @@ def render(story, output):
 
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
             frame = 0
+            last_slot_img: Image.Image | None = None
+            last_photo_slot = -1
             for i, beat in enumerate(timed_beats):
-                base = card(story["title"], beat.text, i, len(timed_beats), example, story=story)
-                # Switch photo every ~2 beats (~3.5-4.5s) when photos are available; interleave dynamic scenes
-                photo_slot = (i // 2)
+                base = card(
+                    story["title"],
+                    beat.text,
+                    i,
+                    len(timed_beats),
+                    example,
+                    story=story,
+                    draw_caption=False,
+                    backdrop=backdrop,
+                )
+                photo_slot = i // 2
                 use_photo = bool(stage_images) and ((i // 2) % 3 != 2)
                 active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+                if active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None:
+                    prev_for_fade = last_slot_img
+                else:
+                    prev_for_fade = None
 
+                slot_frame = 0
                 for j in range(beat.frame_count):
                     image = base.copy()
                     d = ImageDraw.Draw(image)
+                    t_sec = frame / float(FPS)
                     global_progress = frame / total_frames
                     local_progress = j / max(1, beat.frame_count)
                     if not draw_example(d, story.get("worked_example", ""), (i + local_progress) / len(timed_beats)):
                         if active_img is not None:
                             kb = ken_burns_crop(active_img, 896, 556, progress=local_progress, variant=photo_slot)
-                            image.paste(kb, (92, 662))
-                            d.rounded_rectangle((92, 662, 988, 1218), 12, outline=accent, width=3)
+                            blended = blend_crossfade(prev_for_fade, kb, frame_in_slot=slot_frame, transition_frames=8)
+                            image.paste(blended, (92, 662))
+                            d.rounded_rectangle((92, 662, 988, 1218), 14, outline=accent, width=3)
+                            last_slot_img = blended
+                            last_photo_slot = photo_slot
                         else:
                             animate(d, i, local_progress, example, story=story, global_progress=global_progress)
+                    draw_karaoke_caption(
+                        d,
+                        beat=beat,
+                        t_sec=t_sec,
+                        box_x=104,
+                        box_y=1296,
+                        max_width=868,
+                        max_lines=4,
+                        start_size=58,
+                        min_size=28,
+                        line_spacing=1.22,
+                        font_fn=font,
+                        active_hex=accent,
+                        spoken_hex=WHITE,
+                        upcoming_hex=dim,
+                        center=False,
+                    )
+                    draw_audio_visualizer(
+                        d,
+                        x0=106,
+                        y_mid=1572,
+                        width=864,
+                        bar_count=32,
+                        t_sec=t_sec,
+                        accent_hex=accent,
+                        secondary_hex=secondary,
+                        max_half_height=14,
+                    )
                     frame += 1
-                    d.line((90, 1630, 90 + 870 * frame / total_frames, 1630), fill=accent, width=8)
-                    buffer = io.BytesIO()
-                    image.save(buffer, format="PNG", compress_level=1)
-                    proc.stdin.write(buffer.getbuffer())
+                    slot_frame += 1
+                    d.line((90, 1648, 90 + 900 * frame / total_frames, 1648), fill=accent, width=8)
+                    proc.stdin.write(image.tobytes())
             proc.stdin.close()
             if proc.wait():
                 raise RuntimeError("FFmpeg failed")
