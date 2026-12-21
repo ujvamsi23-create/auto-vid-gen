@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from src.catchup import build_catchup_formats, retry_missed_uploads
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
 from src.longform_renderer import _fmt_chapter_ts
@@ -344,6 +345,48 @@ class TestHistoryAndValidation(unittest.TestCase):
             self.assertFalse(stale_uuid.exists())
             self.assertTrue((lab_dir / "keep.log").exists())
             self.assertEqual(db.get_published_videos_on_disk(), [])
+
+    def test_catchup_plan_and_missed_upload_replay(self) -> None:
+        plan = build_catchup_formats(
+            short_24h=1,
+            longform_24h=1,
+            short_target=2,
+            longform_target=4,
+            max_runs=3,
+        )
+        self.assertEqual(plan, ["longform", "short", "longform"])
+        self.assertEqual(build_catchup_formats(2, 4, 2, 4, 3), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            out_dir.mkdir()
+            db = HistoryDB(root / "history.db")
+            rid = "44444444-4444-4444-4444-444444444444"
+            mp4 = out_dir / f"{rid}.mp4"
+            mp4.write_bytes(b"video-bytes")
+            pkg = {"topic": "Trade straits", "title": "Strait Logistics", "description": "Info", "format": "16:9"}
+            db.reserve_episode(rid, pkg)
+            db.update_episode(rid, status="UPLOAD_FAILED", video_path=str(mp4), error_message="offline")
+
+            mock_uploader = Mock()
+            mock_uploader.publish_all.return_value = SimpleNamespace(
+                youtube_url="https://youtube.com/watch?v=catchup99",
+                instagram_url=None,
+                errors=[],
+                quota_or_policy_halt=False,
+            )
+            fake_runner = SimpleNamespace(
+                skip_upload=False,
+                settings=SimpleNamespace(enable_youtube_upload=True, cleanup_video_after_upload=True),
+                db=db,
+                uploader=mock_uploader,
+                logger=logging.getLogger(__name__),
+            )
+            retried = retry_missed_uploads(fake_runner)
+            self.assertEqual(retried, 1)
+            self.assertFalse(mp4.exists())
+            self.assertEqual(db.get_recent_published_counts_24h(), (0, 1))
 
 
 if __name__ == "__main__":

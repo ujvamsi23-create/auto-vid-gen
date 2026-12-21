@@ -2,7 +2,7 @@ param(
     [string]$TaskName = "AutoVidGenDaily",
     [string]$RunAt = "20:00",
     [int]$RunsPerDay = 30,
-    [ValidateSet("short", "longform", "cleanup")]
+    [ValidateSet("short", "longform", "cleanup", "catchup")]
     [string]$Format = "short",
     [switch]$SkipLogonTrigger
 )
@@ -16,6 +16,7 @@ if (-not (Test-Path $PythonExe)) {
 }
 
 $RunnerScript = Join-Path $RepoDir "scripts\run_${Format}.ps1"
+$CliArgs = if ($Format -eq "catchup") { "--catchup" } else { "--run-once --format $Format" }
 if ($Format -eq "cleanup") {
 $RunnerContent = @"
 `$ErrorActionPreference = 'Continue'
@@ -65,7 +66,7 @@ try {
         }
     }
 
-    & '$PythonExe' main.py --run-once --format $Format *>> 'logs\scheduler.log'
+    & '$PythonExe' main.py $CliArgs *>> 'logs\scheduler.log'
     Add-Content -Path 'logs\scheduler.log' -Value "=== Finished exit_code=`$LASTEXITCODE at `$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
 } finally {
     [void][AutoVidGen.Win32Power]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16))
@@ -75,21 +76,29 @@ exit `$LASTEXITCODE
 }
 Set-Content -Path $RunnerScript -Value $RunnerContent -Encoding UTF8
 
-$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$RunnerScript`""
+$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunnerScript`""
+$Triggers = @()
 if ($RunsPerDay -gt 1) {
     $IntervalMinutes = [Math]::Max(1, [int][Math]::Floor(1440 / $RunsPerDay))
-    $ScheduleTrigger = New-ScheduledTaskTrigger -Once -At $RunAt -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
+    $Triggers += New-ScheduledTaskTrigger -Once -At $RunAt -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
     $ScheduleDesc = "$RunsPerDay times/day (every $IntervalMinutes minutes, anchored at $RunAt)"
-} else {
-    $ScheduleTrigger = New-ScheduledTaskTrigger -Daily -At $RunAt
+} elseif ($RunsPerDay -eq 1) {
+    $Triggers += New-ScheduledTaskTrigger -Daily -At $RunAt
     $ScheduleDesc = "daily at $RunAt"
+} else {
+    $ScheduleDesc = "at user logon"
 }
 
-$Triggers = @($ScheduleTrigger)
 if (-not $SkipLogonTrigger) {
     $LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $LogonTrigger.Delay = "PT1M"
+    $LogonTrigger.Delay = if ($Format -eq "catchup") { "PT20S" } else { "PT1M" }
     $Triggers += $LogonTrigger
+}
+
+$ExecLimit = switch ($Format) {
+    "catchup" { New-TimeSpan -Hours 3 }
+    "cleanup" { New-TimeSpan -Minutes 5 }
+    default   { New-TimeSpan -Hours 2 }
 }
 
 $Settings = New-ScheduledTaskSettingsSet `
@@ -99,7 +108,7 @@ $Settings = New-ScheduledTaskSettingsSet `
     -WakeToRun `
     -RunOnlyIfIdle:$false `
     -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    -ExecutionTimeLimit $ExecLimit
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Triggers -Settings $Settings -Force | Out-Null
 Write-Host "Registered Windows Scheduled Task '$TaskName' ($ScheduleDesc)."

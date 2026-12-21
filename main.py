@@ -16,6 +16,7 @@ from typing import Any, Callable, TypeVar
 from datetime import datetime, timedelta
 
 from src.api_server import start_dashboard_server
+from src.catchup import acquire_pipeline_lock, run_startup_catchup
 from src.config import Settings, get_settings
 from src.db import HistoryDB
 from src.healthcheck import run_preflight, summarize_preflight
@@ -91,6 +92,11 @@ class PipelineRunner:
             self.logger.info("Cleaned temporary workspace: %s", work_dir)
 
     def run_once(self) -> int:
+        """Acquire pipeline lock and execute one complete video generation and publishing cycle."""
+        with acquire_pipeline_lock(self.settings.data_dir / "pipeline.lock", logger=self.logger):
+            return self._execute_once()
+
+    def _execute_once(self) -> int:
         """Execute one complete video generation and publishing cycle."""
         minimum = 512 if self.settings.renderer == "windows" else 5120
         if shutil.disk_usage(self.settings.output_dir).free < minimum * 1024**2:
@@ -266,6 +272,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--check", action="store_true", help="Run preflight environment diagnostics and exit.")
     mode.add_argument("--serve", action="store_true", help="Start local web control center on http://127.0.0.1:8787.")
     mode.add_argument("--clear-halt", action="store_true", help="Clear manual-review circuit breaker in history.db.")
+    mode.add_argument("--catchup", action="store_true", help="Complete missed uploads and missed daily cycles, then exit.")
     parser.add_argument("--skip-upload", action="store_true", help="Render MP4 locally without uploading.")
     parser.add_argument(
         "--format",
@@ -295,6 +302,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         start_dashboard_server(settings, lambda: PipelineRunner(settings=settings, skip_upload=True))
         return 0
+
+    if args.catchup:
+        return run_startup_catchup(
+            settings=settings,
+            logger=logger,
+            runner_factory=PipelineRunner,
+            skip_upload=args.skip_upload,
+        )
 
     runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload, video_format=args.format)
     if args.daemon:

@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterator
@@ -181,6 +181,81 @@ class HistoryDB:
                 "UPDATE episodes SET video_path = NULL, updated_at = ? WHERE run_id = ?",
                 (now, run_id),
             )
+
+    def get_retryable_uploads(self) -> list[dict[str, Any]]:
+        """Return failed/local rendered episodes safe to retry uploading to YouTube."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, status, video_path, script_json, COALESCE(error_message, '') AS error_message
+                FROM episodes
+                WHERE status IN ('UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
+                  AND COALESCE(video_path, '') != ''
+                  AND COALESCE(error_message, '') NOT LIKE '%Verify publication manually%'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                package = json.loads(row["script_json"])
+            except Exception:
+                continue
+            results.append(
+                {
+                    "run_id": row["run_id"],
+                    "status": row["status"],
+                    "video_path": row["video_path"],
+                    "package": package,
+                }
+            )
+        return results
+
+    def expire_stale_in_progress(self, max_age_hours: float = 3.0) -> int:
+        """Mark crashed/abandoned IN_PROGRESS rows older than max_age_hours as INTERRUPTED."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE episodes
+                SET status = 'INTERRUPTED',
+                    error_message = COALESCE(error_message, 'Previous run interrupted before completion'),
+                    updated_at = ?
+                WHERE status = 'IN_PROGRESS' AND updated_at < ?
+                """,
+                (now, cutoff),
+            )
+        return int(cur.rowcount or 0)
+
+    def get_recent_published_counts_24h(self) -> tuple[int, int]:
+        """Return (short_published_24h, longform_published_24h) counts from the last 24 hours."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT script_json
+                FROM episodes
+                WHERE status = 'PUBLISHED'
+                  AND COALESCE(youtube_url, '') != ''
+                  AND created_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        shorts = 0
+        longforms = 0
+        for row in rows:
+            try:
+                pkg = json.loads(row["script_json"])
+            except Exception:
+                shorts += 1
+                continue
+            is_long = pkg.get("format") == "16:9" or bool(pkg.get("chapters"))
+            if is_long:
+                longforms += 1
+            else:
+                shorts += 1
+        return shorts, longforms
 
     def is_halted(self) -> bool:
         """Return True if pipeline was halted for manual intervention."""
