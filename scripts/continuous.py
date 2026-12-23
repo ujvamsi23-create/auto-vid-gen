@@ -78,6 +78,13 @@ def main():
                     time.sleep(60)
                     continue
                 previous = None
+                pending_fn = getattr(db, "get_retryable_uploads", None)
+                if callable(pending_fn) and pending_fn():
+                    logging.info("Replaying queued pending uploads before generating new videos...")
+                    subprocess.run([sys.executable, "main.py", "--replay-pending"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+                    continue
                 kind = state.read_text().strip() if state.exists() else "short"
                 if kind not in {"short", "longform", "clip_short", "clip_long"}:
                     kind = "short"

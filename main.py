@@ -16,7 +16,7 @@ from typing import Any, Callable, TypeVar
 from datetime import datetime, timedelta
 
 from src.api_server import start_dashboard_server
-from src.catchup import acquire_pipeline_lock, run_startup_catchup
+from src.catchup import acquire_pipeline_lock, retry_missed_uploads, run_startup_catchup
 from src.clip_farmer import ClipFarmGenerator, render_clip_farm
 from src.config import Settings, get_settings
 from src.db import HistoryDB
@@ -292,6 +292,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--serve", action="store_true", help="Start local web control center on http://127.0.0.1:8787.")
     mode.add_argument("--clear-halt", action="store_true", help="Clear manual-review circuit breaker in history.db.")
     mode.add_argument("--catchup", action="store_true", help="Complete missed uploads and missed daily cycles, then exit.")
+    mode.add_argument("--replay-pending", action="store_true", help="Upload locally saved UPLOAD_FAILED videos and clean storage.")
     parser.add_argument("--skip-upload", action="store_true", help="Render MP4 locally without uploading.")
     parser.add_argument(
         "--format",
@@ -329,6 +330,12 @@ def main(argv: list[str] | None = None) -> int:
             runner_factory=PipelineRunner,
             skip_upload=args.skip_upload,
         )
+
+    if args.replay_pending:
+        with acquire_pipeline_lock(settings.data_dir / "pipeline.lock", logger=logger):
+            runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload, video_format="short")
+            retry_missed_uploads(runner)
+            return 0
 
     runner = PipelineRunner(settings=settings, skip_upload=args.skip_upload, video_format=args.format)
     if args.daemon:

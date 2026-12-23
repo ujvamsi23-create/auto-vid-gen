@@ -138,6 +138,18 @@ def retry_missed_uploads(runner) -> int:
                 error_message="; ".join(report.errors or ["Quota or policy limit reached"]),
             )
             break
+        cooldown = getattr(report, "upload_cooldown_hours", 0.0)
+        if isinstance(cooldown, (int, float)) and cooldown > 0:
+            runner.db.set_upload_cooldown(
+                cooldown,
+                "; ".join(report.errors or ["YouTube daily upload limit reached"]),
+            )
+            runner.db.update_episode(
+                run_id,
+                status="UPLOAD_FAILED",
+                error_message="; ".join(report.errors or ["YouTube daily upload limit reached"]),
+            )
+            break
         if report.errors:
             status = "PARTIAL_PUBLISHED" if (report.youtube_url or report.instagram_url) else "UPLOAD_FAILED"
             runner.db.update_episode(
@@ -154,6 +166,10 @@ def retry_missed_uploads(runner) -> int:
             youtube_url=report.youtube_url,
             instagram_url=report.instagram_url,
         )
+        if (package.get("format") == "16:9" or package.get("chapters")) and report.youtube_url:
+            from src.thumbnails import after_publish
+
+            after_publish(runner.settings, run_id, runner.logger)
         if runner.settings.cleanup_video_after_upload and report.youtube_url:
             delete_video_file(video_path, runner.logger)
             runner.db.clear_video_path(run_id)
