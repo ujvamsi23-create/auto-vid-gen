@@ -404,7 +404,7 @@ def assemble_kinetic_clip_video(
     concat_list.write_text("\n".join(f"file '{p.name}'" for p in seg_files), encoding="utf-8")
 
     audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
-    sub_style = "FontName=Segoe UI,Bold=1,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H78000000,BorderStyle=4,Outline=1,Alignment=2,MarginV=58"
+    sub_style = "FontName=Segoe UI,Bold=1,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=72"
     subprocess.run(
         [
             ffmpeg, "-y", "-loglevel", "error",

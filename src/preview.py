@@ -23,6 +23,14 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.studio_gl import (
+    CAMERA_MOTIONS,
+    SCENE_ARCHETYPES,
+    build_minimal_overlay,
+    compute_speech_pulse,
+    default_scene_for_genre,
+    render_studio_frames,
+)
 
 
 LINES = [
@@ -380,9 +388,39 @@ def render(story, output):
                     story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
                 return output
 
-        # Fetch full-bleed 1080x1920 Wikimedia visuals so the video fills the entire frame
+        # Prefer OpenGL 3D PBR raymarched visuals when enabled for regular Shorts
+        total_frames = max(1, sum(b.frame_count for b in timed_beats))
+        gl_stream: tuple[bytes, object] | None = None
+        if not is_worked and os.getenv("ENABLE_STUDIO_GL", "true").strip().lower() not in {"0", "false", "no", "off"}:
+            try:
+                scene_name = str(story.get("visual_scene") or "").strip().lower()
+                if scene_name not in SCENE_ARCHETYPES:
+                    scene_name = default_scene_for_genre(genre)
+                cam_motion = str(story.get("camera_motion") or "slow_orbit").strip().lower()
+                if cam_motion not in CAMERA_MOTIONS:
+                    cam_motion = "slow_orbit"
+                pulse = compute_speech_pulse(voice_wav, FPS, total_frames)
+                cand_iter = render_studio_frames(
+                    width=1080,
+                    height=1920,
+                    fps=FPS,
+                    beats=timed_beats,
+                    title=str(story.get("title", "")),
+                    scene_name=scene_name,
+                    camera_motion=cam_motion,
+                    accent_hex=accent,
+                    secondary_hex=secondary,
+                    speech_pulse=pulse,
+                )
+                first_gl = next(cand_iter, None)
+                if first_gl is not None:
+                    gl_stream = (first_gl, cand_iter)
+            except Exception:
+                gl_stream = None
+
+        # Fetch full-bleed 1080x1920 Wikimedia visuals as fallback if GL shader stream is unavailable
         stage_images: list[Image.Image] = []
-        if not is_worked:
+        if not is_worked and gl_stream is None:
             queries = [
                 str(story.get("topic", "")),
                 str(story.get("title", "")),
@@ -394,7 +432,6 @@ def render(story, output):
                     stage_images.append(im.copy())
 
         backdrop = create_gradient_backdrop(1080, 1920, bg, accent, secondary)
-        total_frames = max(1, sum(b.frame_count for b in timed_beats))
         audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
 
         cmd = [
@@ -451,108 +488,105 @@ def render(story, output):
 
         hook_frames = int(FPS * 2.5)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
-            frame = 0
-            last_slot_img: Image.Image | None = None
-            last_photo_slot = -1
-            slot_frame_cursor: dict[int, int] = {}
-            for i, beat in enumerate(timed_beats):
-                photo_slot = i // 2
-                if is_worked:
-                    base = card(
-                        story["title"],
-                        beat.text,
-                        i,
-                        len(timed_beats),
-                        example,
-                        story=story,
-                        draw_caption=False,
-                        backdrop=backdrop,
-                    )
-                else:
-                    base = backdrop
-
-                use_photo = bool(stage_images) and not is_worked
-                active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
-                prev_for_fade = (
-                    last_slot_img
-                    if (active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None)
-                    else None
-                )
-
-                for j in range(beat.frame_count):
-                    t_sec = frame / float(FPS)
-                    global_progress = frame / total_frames
-                    local_progress = j / max(1, beat.frame_count)
-                    cur_slot_frame = slot_frame_cursor.get(photo_slot, 0)
-                    slot_dur_frames = max(1, slot_total_frames.get(photo_slot, beat.frame_count))
-                    continuous_slot_progress = cur_slot_frame / float(slot_dur_frames)
-
+            if gl_stream is not None:
+                first_gl, rest_gl = gl_stream
+                proc.stdin.write(first_gl)
+                for raw_frame in rest_gl:
+                    proc.stdin.write(raw_frame)
+            else:
+                frame = 0
+                last_slot_img: Image.Image | None = None
+                last_photo_slot = -1
+                slot_frame_cursor: dict[int, int] = {}
+                for i, beat in enumerate(timed_beats):
+                    photo_slot = i // 2
                     if is_worked:
-                        image = base.copy()
-                        d = ImageDraw.Draw(image)
-                        draw_example(d, story.get("worked_example", ""), (i + local_progress) / len(timed_beats))
-                        cap_box_y = 1310
+                        base = card(
+                            story["title"],
+                            beat.text,
+                            i,
+                            len(timed_beats),
+                            example,
+                            story=story,
+                            draw_caption=False,
+                            backdrop=backdrop,
+                        )
                     else:
-                        if active_img is not None:
-                            kb = ken_burns_crop(active_img, 1080, 1920, progress=continuous_slot_progress, variant=photo_slot)
-                            image = blend_crossfade(prev_for_fade, kb, frame_in_slot=cur_slot_frame, transition_frames=10).copy()
+                        base = backdrop
+
+                    use_photo = bool(stage_images) and not is_worked
+                    active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+                    prev_for_fade = (
+                        last_slot_img
+                        if (active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None)
+                        else None
+                    )
+
+                    for j in range(beat.frame_count):
+                        t_sec = frame / float(FPS)
+                        global_progress = frame / total_frames
+                        local_progress = j / max(1, beat.frame_count)
+                        cur_slot_frame = slot_frame_cursor.get(photo_slot, 0)
+                        slot_dur_frames = max(1, slot_total_frames.get(photo_slot, beat.frame_count))
+                        continuous_slot_progress = cur_slot_frame / float(slot_dur_frames)
+
+                        if is_worked:
+                            image = base.copy()
                             d = ImageDraw.Draw(image)
-                            last_slot_img = image.copy()
-                            last_photo_slot = photo_slot
+                            draw_example(d, story.get("worked_example", ""), (i + local_progress) / len(timed_beats))
+                            draw_karaoke_caption(
+                                d,
+                                beat=beat,
+                                t_sec=t_sec,
+                                box_x=84,
+                                box_y=1310,
+                                max_width=912,
+                                max_lines=2,
+                                start_size=54,
+                                min_size=30,
+                                line_spacing=1.20,
+                                font_fn=font,
+                                active_hex=accent,
+                                spoken_hex=WHITE,
+                                upcoming_hex=dim,
+                                center=True,
+                            )
+                            draw_audio_visualizer(
+                                d,
+                                x0=120,
+                                y_mid=1612,
+                                width=840,
+                                bar_count=32,
+                                t_sec=t_sec,
+                                accent_hex=accent,
+                                secondary_hex=secondary,
+                                max_half_height=12,
+                            )
+                            d.line((90, 1654, 90 + 900 * (frame + 1) / total_frames, 1654), fill=accent, width=8)
                         else:
-                            image = backdrop.copy()
-                            d = ImageDraw.Draw(image)
-                            animate(d, i, local_progress, False, story=story, global_progress=global_progress)
-
-                        # Dark editorial bottom gradient band so compact subtitles stay crisp on full-bleed footage
-                        d.rectangle((0, 1410, 1080, 1920), fill="#060c18")
-                        d.line((0, 1410, 1080, 1410), fill="#1f3454", width=2)
-
-                        # Compact top channel/genre pill (unobtrusive, leaves 85%+ screen for visuals)
-                        d.rounded_rectangle((64, 72, 540, 124), 24, fill="#091322", outline=accent, width=2)
-                        d.text((88, 98), f"{brand}  ·  {genre_label}", font=font(24), fill=accent, anchor="lm")
-
-                        # Show compact hook headline ONLY in the opening 2.5 seconds (no giant text wall!)
-                        if frame < hook_frames:
-                            title_rows = wrap(str(story["title"]), 54, 920)[:2]
-                            box_h = 46 + len(title_rows) * 66
-                            d.rounded_rectangle((64, 148, 1016, 148 + box_h), 22, fill="#07101f", outline="#284266", width=2)
-                            for r_idx, row in enumerate(title_rows):
-                                d.text((92, 172 + r_idx * 64), row, font=font(52), fill=WHITE, anchor="lt")
-                        cap_box_y = 1442
-
-                    draw_karaoke_caption(
-                        d,
-                        beat=beat,
-                        t_sec=t_sec,
-                        box_x=84,
-                        box_y=cap_box_y,
-                        max_width=912,
-                        max_lines=2,
-                        start_size=54,
-                        min_size=30,
-                        line_spacing=1.20,
-                        font_fn=font,
-                        active_hex=accent,
-                        spoken_hex=WHITE,
-                        upcoming_hex=dim,
-                        center=True,
-                    )
-                    draw_audio_visualizer(
-                        d,
-                        x0=120,
-                        y_mid=1612,
-                        width=840,
-                        bar_count=32,
-                        t_sec=t_sec,
-                        accent_hex=accent,
-                        secondary_hex=secondary,
-                        max_half_height=12,
-                    )
-                    frame += 1
-                    slot_frame_cursor[photo_slot] = cur_slot_frame + 1
-                    d.line((90, 1654, 90 + 900 * frame / total_frames, 1654), fill=accent, width=8)
-                    proc.stdin.write(image.tobytes())
+                            if active_img is not None:
+                                kb = ken_burns_crop(active_img, 1080, 1920, progress=continuous_slot_progress, variant=photo_slot)
+                                bg_frame = blend_crossfade(prev_for_fade, kb, frame_in_slot=cur_slot_frame, transition_frames=10).copy()
+                                last_slot_img = bg_frame.copy()
+                                last_photo_slot = photo_slot
+                            else:
+                                bg_frame = backdrop.copy()
+                                d_bg = ImageDraw.Draw(bg_frame)
+                                animate(d_bg, i, local_progress, False, story=story, global_progress=global_progress)
+                            ov = build_minimal_overlay(
+                                width=1080,
+                                height=1920,
+                                title=str(story.get("title", "")),
+                                beat=beat,
+                                t_sec=t_sec,
+                                frame_idx=frame,
+                                fps=FPS,
+                                accent_hex=accent,
+                            )
+                            image = Image.alpha_composite(bg_frame.convert("RGBA"), ov).convert("RGB")
+                        frame += 1
+                        slot_frame_cursor[photo_slot] = cur_slot_frame + 1
+                        proc.stdin.write(image.tobytes())
             proc.stdin.close()
             if proc.wait():
                 raise RuntimeError("FFmpeg failed")

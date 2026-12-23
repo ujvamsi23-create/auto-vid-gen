@@ -30,6 +30,14 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.studio_gl import (
+    CAMERA_MOTIONS,
+    SCENE_ARCHETYPES,
+    build_minimal_overlay,
+    compute_speech_pulse,
+    default_scene_for_genre,
+    render_studio_frames,
+)
 
 
 FPS = 30
@@ -444,42 +452,46 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
 
                     if active_img is not None:
                         kb = ken_burns_crop(active_img, WIDTH, HEIGHT, progress=continuous_progress, variant=photo_slot)
-                        image = blend_crossfade(prev_for_fade, kb, frame_in_slot=cur_slot_f, transition_frames=10).copy()
-                        d = ImageDraw.Draw(image)
-                        last_slot_img = image.copy()
+                        bg_frame = blend_crossfade(prev_for_fade, kb, frame_in_slot=cur_slot_f, transition_frames=10).copy()
+                        last_slot_img = bg_frame.copy()
                         last_photo_slot = photo_slot
-                        # Clean full-screen editorial header strip + compact lower subtitle bar (90% unobstructed film!)
-                        d.rectangle((0, 0, WIDTH, 68), fill="#050914")
-                        d.text((64, 34), f"{str(package.get('genre', 'GEOPOLITICS')).upper()}  ·  CH {int(ch['chapter_number']):02d}/{len(chapters):02d}  —  {ch['chapter_title'][:58]}", font=_font(24), fill=accent, anchor="lm")
-                        d.rectangle((0, 912, WIDTH, HEIGHT), fill="#050914")
-                        d.line((0, 912, WIDTH, 912), fill="#1f3454", width=2)
-                        cap_box_y = 934
+                        ch_label = f"{str(package.get('genre', 'GEOPOLITICS')).upper()} · CH {int(ch['chapter_number']):02d}/{len(chapters):02d} — {ch['chapter_title'][:48]}"
+                        ov = build_minimal_overlay(
+                            width=WIDTH,
+                            height=HEIGHT,
+                            title=str(ch.get("chapter_title", "")) if frame == 0 else "",
+                            beat=beat,
+                            t_sec=beat_t_sec,
+                            frame_idx=frame,
+                            fps=FPS,
+                            accent_hex=accent,
+                            chapter_label=ch_label,
+                        )
+                        image = Image.alpha_composite(bg_frame.convert("RGBA"), ov).convert("RGB")
                     else:
                         image = base.copy()
                         d = ImageDraw.Draw(image)
                         _draw_dynamic_right_panel(d, genre, global_beat_idx, frame / total_frames)
-                        cap_box_y = 874
-
-                    draw_karaoke_caption(
-                        d,
-                        beat=beat,
-                        t_sec=beat_t_sec,
-                        box_x=130,
-                        box_y=cap_box_y,
-                        max_width=WIDTH - 260,
-                        max_lines=1 if active_img is not None else 2,
-                        start_size=36,
-                        min_size=24,
-                        line_spacing=1.20,
-                        font_fn=_font,
-                        active_hex=accent,
-                        spoken_hex="#ffffff",
-                        upcoming_hex=dim,
-                        center=True,
-                    )
+                        draw_karaoke_caption(
+                            d,
+                            beat=beat,
+                            t_sec=beat_t_sec,
+                            box_x=130,
+                            box_y=874,
+                            max_width=WIDTH - 260,
+                            max_lines=2,
+                            start_size=36,
+                            min_size=24,
+                            line_spacing=1.20,
+                            font_fn=_font,
+                            active_hex=accent,
+                            spoken_hex="#ffffff",
+                            upcoming_hex=dim,
+                            center=True,
+                        )
+                        d.line((80, 1054, 80 + (WIDTH - 160) * (frame + 1) / total_frames, 1054), fill=accent, width=6)
                     frame += 1
                     slot_cursor[photo_slot] = cur_slot_f + 1
-                    d.line((80, 1054, 80 + (WIDTH - 160) * frame / total_frames, 1054), fill=accent, width=6)
                     yield image.tobytes()
 
         if cinematic:
@@ -491,6 +503,39 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 return output
             except Exception:
                 logging.getLogger("auto_vid_gen").exception("Cinema unavailable, retaining audio for standard render")
+                for attempt in range(2):
+                    (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
+        if not stage_images and os.getenv("ENABLE_STUDIO_GL", "true").strip().lower() not in {"0", "false", "no", "off"}:
+            try:
+                gl_beats = [replace(bt, start_sec=ch_off + bt.start_sec, end_sec=ch_off + bt.end_sec) for _, _, bt, _, ch_off in all_beats]
+                scene_name = str(package.get("visual_scene") or "").strip().lower()
+                if scene_name not in SCENE_ARCHETYPES:
+                    scene_name = default_scene_for_genre(genre)
+                cam_motion = str(package.get("camera_motion") or "flyover").strip().lower()
+                if cam_motion not in CAMERA_MOTIONS:
+                    cam_motion = "flyover"
+                pulse = compute_speech_pulse(voice_wav, FPS, total_frames)
+                cand_iter = render_studio_frames(
+                    width=WIDTH,
+                    height=HEIGHT,
+                    fps=FPS,
+                    beats=gl_beats,
+                    title=str(package.get("title", "")),
+                    scene_name=scene_name,
+                    camera_motion=cam_motion,
+                    accent_hex=accent,
+                    secondary_hex=secondary,
+                    speech_pulse=pulse,
+                )
+                first_gl = next(cand_iter, None)
+                if first_gl is not None:
+                    def gl_film():
+                        yield first_gl
+                        yield from cand_iter
+                    _encode_video(cmd, root, gl_film, total_frames).replace(output)
+                    return output
+            except Exception:
+                logging.getLogger("auto_vid_gen").exception("Studio GL unavailable for longform, using standard frames")
                 for attempt in range(2):
                     (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
         _encode_video(cmd, root, frames, total_frames).replace(output)

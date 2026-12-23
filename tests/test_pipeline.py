@@ -295,7 +295,7 @@ class TestHistoryAndValidation(unittest.TestCase):
             self.assertTrue(out_wav.exists())
             with wave.open(str(out_wav), "rb") as w:
                 self.assertEqual(w.getframerate(), 48000)
-                self.assertEqual(w.getnchannels(), 1)
+                self.assertIn(w.getnchannels(), (1, 2))
                 self.assertGreater(w.getnframes(), 48000 * 2)
                 raw = w.readframes(w.getnframes())
             self.assertTrue(any(b != 0 for b in raw))

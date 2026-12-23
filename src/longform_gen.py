@@ -150,6 +150,14 @@ class LongformScriptGenerator:
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "hashtags": {"type": "array", "minItems": 2, "maxItems": 6, "items": {"type": "string"}},
+                "visual_scene": {
+                    "type": "string",
+                    "enum": ["orbital_cosmos", "kinetic_monolith", "ocean_horizon", "neural_lattice", "terrain_grid"],
+                },
+                "camera_motion": {
+                    "type": "string",
+                    "enum": ["slow_orbit", "dolly_push", "flyover"],
+                },
                 "chapters": {
                     "type": "array",
                     "minItems": chapter_count,
@@ -178,6 +186,7 @@ Rules:
 - Chapter 1 must open with the immediate hook/stakes and why this matters globally today.
 - Middle chapters must cover historical context, key actors/geography, and geopolitical/economic ripple effects.
 - Final chapter must summarize what to watch next without fabricating predictions.
+- Choose visual_scene and camera_motion from the schema enums to direct the 3D environment.
 - Keep title compelling and under 75 characters. Hashtags must start with # without spaces.
 Return JSON strictly matching the schema."""
         outline = self._call_ollama_json(prompt, schema=schema, num_predict=1024 if not attempt else 1280)
@@ -312,6 +321,8 @@ Return JSON strictly matching the schema."""
             "title": str(outline["title"]).strip()[:85],
             "description": str(outline["description"]).strip(),
             "hashtags": cleaned_tags[:6],
+            "visual_scene": str(outline.get("visual_scene") or "").strip().lower(),
+            "camera_motion": str(outline.get("camera_motion") or "flyover").strip().lower(),
             "source_name": dossier.source_name,
             "source_url": dossier.source_url,
             "published_at": dossier.published_at,

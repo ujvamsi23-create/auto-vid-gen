@@ -14,9 +14,9 @@ from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.seed_ingestor import SeedIngestor
 
 
-SYSTEM_PROMPT = """Write gripping, original short-form vertical videos for a global curious audience.
-Use vivid storytelling, concrete hooks, and natural spoken rhythm. Avoid imitation, copyrighted characters, invented quotes, claims of personal experience, fake sources, and dry textbook phrasing.
-Output ONLY valid JSON matching the exact schema requested, with no markdown fences or commentary."""
+SYSTEM_PROMPT = """You are an autonomous cinematic showrunner producing original, high-retention vertical shorts.
+Invent fresh premises with vivid spoken rhythm, concrete opening hooks, and zero filler. Avoid copyrighted characters, invented quotes, and cliché openers.
+Output ONLY valid JSON matching the requested schema."""
 
 
 GENRE_PROFILES: dict[str, tuple[str, str]] = {
@@ -251,6 +251,14 @@ class ScriptGenerator:
                         "maxItems": 5,
                         "items": {"type": "string"},
                     },
+                    "visual_scene": {
+                        "type": "string",
+                        "enum": ["orbital_cosmos", "kinetic_monolith", "ocean_horizon", "neural_lattice", "terrain_grid"],
+                    },
+                    "camera_motion": {
+                        "type": "string",
+                        "enum": ["slow_orbit", "dolly_push", "flyover"],
+                    },
                     "narration": {"type": "string"},
                 },
             }
@@ -358,22 +366,22 @@ class ScriptGenerator:
         active_niche = genre_label or self.settings.niche
         style_note = f"\nStorytelling Direction: {genre_direction}" if genre_direction else ""
         if compact:
-            return f"""Create a gripping, natural-sounding short-form video script engineered for maximum retention.
-Genre / Niche: {active_niche}
-Language & Tone: {self.settings.language}, vivid, conversational, cinematic (never robotic or textbook-like; never start with "Welcome back" or "In today's video").{style_note}
-Target duration: {seconds} seconds.
-Narration length: write 5 to 7 crisp spoken sentences totaling {max(65, int(1.5*seconds))} to {int(2.2*seconds)} words (never under {max(55, int(1.1*seconds))} words). Open in the first sentence with an irresistible curiosity hook, develop vivid stakes in the middle sentences, and end with a sharp punchy twist or question.
+            return f"""Genre: {active_niche} ({self.settings.language}){style_note}
+Duration: {seconds}s (~{max(65, int(1.5*seconds))}-{int(2.2*seconds)} spoken words, 5-7 punchy sentences).
+Choose your own visual_scene (orbital_cosmos, kinetic_monolith, ocean_horizon, neural_lattice, terrain_grid) and camera_motion (slow_orbit, dolly_push, flyover) that best fits your story.
 {seeds_block}
-Do NOT repeat or closely resemble any of these previously covered topics:
+Do NOT repeat any of these covered topics:
 {avoid_block}
 {feedback_block}
-Return strict JSON with this exact structure:
+Return strict JSON:
 {{
   "topic": "concise unique topic premise",
   "title": "high-CTR curiosity title under 55 characters",
   "description": "engaging 2-sentence summary",
   "hashtags": ["#shorts", "#storytelling"],
-  "narration": "write 70 to 110 words of vivid original spoken narration here, never return these instructions"
+  "visual_scene": "orbital_cosmos",
+  "camera_motion": "slow_orbit",
+  "narration": "vivid original spoken script"
 }}"""
         return f"""Create an original short-form video package engineered for high retention and watch-time completion.
 Genre / Niche: {active_niche}
@@ -430,6 +438,10 @@ Return strict JSON with this exact structure:
             "low-angle dramatic reveal",
             "clean summary recap frame",
         ]
+        if str(package.get("visual_scene", "")).strip().lower() not in {"orbital_cosmos", "kinetic_monolith", "ocean_horizon", "neural_lattice", "terrain_grid"}:
+            package["visual_scene"] = "orbital_cosmos"
+        if str(package.get("camera_motion", "")).strip().lower() not in {"slow_orbit", "dolly_push", "flyover"}:
+            package["camera_motion"] = "slow_orbit"
         if not str(package.get("character_anchor", "")).strip():
             package["character_anchor"] = "clean minimal dark-slate vector diagram with glowing mint highlights"
         if "scenes" not in package or not isinstance(package.get("scenes"), list) or not package["scenes"]:

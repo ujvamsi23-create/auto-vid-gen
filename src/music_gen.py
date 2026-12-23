@@ -62,12 +62,15 @@ PROGRESSIONS: dict[str, tuple[float, list[tuple[float, ...]]]] = {
 
 
 def build_voice_bgm_filter(voice_input_idx: int = 1, bgm_input_idx: int = 2, bgm_volume: float = 0.085) -> str:
-    """Return a clean sidechain-ducked broadcast mix filter with zero static drone."""
+    """Return a clean stereo broadcast mix filter: warm centered voice + wide ducked studio BGM."""
     return (
         f"[{voice_input_idx}:a]aresample=48000,highpass=f=85,"
+        "equalizer=f=220:width_type=o:width=1.1:g=1.4,"
         "equalizer=f=3100:width_type=o:width=1.2:g=2.0,"
-        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=160,asplit=2[voice][voice_sc];"
-        f"[{bgm_input_idx}:a]aresample=48000,lowpass=f=4600,volume={bgm_volume:.3f}[bgm_raw];"
+        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=160,"
+        "pan=stereo|c0=c0|c1=c0,asplit=2[voice][voice_sc];"
+        f"[{bgm_input_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+        f"lowpass=f=4800,volume={bgm_volume:.3f}[bgm_raw];"
         "[bgm_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=3.5:attack=40:release=340[bgm_ducked];"
         "[voice][bgm_ducked]amix=inputs=2:duration=first:normalize=0,"
         "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
@@ -85,9 +88,10 @@ def _warm_rhodes_tone(freq: float, t: np.ndarray, warmth: float = 0.25) -> np.nd
 
 
 def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sample_rate: int = 48000) -> Path:
-    """Synthesize a rich felt-piano / warm Rhodes progression + subtle bass pulse (zero raw sine buzz)."""
+    """Synthesize a rich 48 kHz stereo felt-piano / warm Rhodes progression + subtle shimmer."""
     total_samples = max(sample_rate, int(round(duration_sec * sample_rate)))
-    mix = np.zeros(total_samples, dtype=np.float32)
+    left = np.zeros(total_samples, dtype=np.float32)
+    right = np.zeros(total_samples, dtype=np.float32)
 
     key = genre.strip().lower()
     if key in {"cosmos", "future-tech", "psychology", "explainer"}:
@@ -122,15 +126,20 @@ def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sampl
         if rel > 0:
             env[-rel:] *= np.linspace(1.0, 0.18, rel, dtype=np.float32)
 
-        # Warm sub-octave bass root + lush multi-harmonic chord pad
-        bass = 0.30 * np.sin(2.0 * np.pi * (chord[0] * 0.5) * lt) * np.exp(-0.35 * lt)
-        pad = np.zeros(seg_len, dtype=np.float32)
+        # Centered sub-octave bass root + stereo-chorused chord pad
+        bass = 0.28 * np.sin(2.0 * np.pi * (chord[0] * 0.5) * lt) * np.exp(-0.35 * lt)
+        pad_l = np.zeros(seg_len, dtype=np.float32)
+        pad_r = np.zeros(seg_len, dtype=np.float32)
         for voice_idx, freq in enumerate(chord):
-            detune = 1.0 + (0.0022 if voice_idx % 2 == 0 else -0.0018)
-            pad += 0.13 * _warm_rhodes_tone(freq * detune, lt, warmth=0.20)
-        mix[i0:i1] += (bass + pad) * env
+            tone_l = 0.13 * _warm_rhodes_tone(freq * 1.0018, lt, warmth=0.20)
+            tone_r = 0.13 * _warm_rhodes_tone(freq * 0.9982, lt, warmth=0.22)
+            pan = 0.38 if voice_idx % 2 == 0 else 0.62
+            pad_l += tone_l * (1.0 - pan * 0.35)
+            pad_r += tone_r * (0.65 + pan * 0.35)
+        left[i0:i1] += (bass + pad_l) * env
+        right[i0:i1] += (bass + pad_r) * env
 
-        # Soft pulsing felt-piano / muted marimba motif across each bar (keeps rhythm fresh)
+        # Soft pulsing felt-piano motif gently panned across the stereo field
         motif_order = (0, 2, 1, 3, 4, 2) if prog_key == "comedy" else (0, 2, 4, 3)
         step_sec = bar_sec / len(motif_order)
         for step_idx, note_idx in enumerate(motif_order):
@@ -149,24 +158,26 @@ def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sampl
             if p_atk > 0:
                 p_env[:p_atk] *= np.linspace(0.0, 1.0, p_atk, dtype=np.float32)
             note_tone = 0.20 * _warm_rhodes_tone(note_freq * 2.0, nt, warmth=0.28) * p_env
-            mix[n0 : n0 + n_len] += note_tone
+            pan_r = 0.32 if step_idx % 2 == 0 else 0.68
+            left[n0 : n0 + n_len] += note_tone * (1.0 - pan_r) * 1.15
+            right[n0 : n0 + n_len] += note_tone * pan_r * 1.15
 
     # Gentle organic soft-clipping warmth + master fade-in/out
-    mix = np.tanh(mix * 0.9).astype(np.float32)
+    stereo = np.column_stack([np.tanh(left * 0.9), np.tanh(right * 0.9)]).astype(np.float32)
     fade_in = min(int(1.0 * sample_rate), total_samples // 5)
     fade_out = min(int(2.2 * sample_rate), total_samples // 3)
     if fade_in > 0:
-        mix[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+        stereo[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)[:, None]
     if fade_out > 0:
-        mix[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+        stereo[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)[:, None]
 
-    peak = float(np.max(np.abs(mix)))
+    peak = float(np.max(np.abs(stereo)))
     if peak > 0:
-        mix = (mix / peak) * 0.70
+        stereo = (stereo / peak) * 0.70
 
-    pcm = np.clip(mix * 32767.0, -32767, 32767).astype("<i2")
+    pcm = np.clip(stereo * 32767.0, -32767, 32767).astype("<i2")
     with wave.open(str(out_wav), "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm.tobytes())
@@ -213,7 +224,7 @@ def prepare_background_music(
                 "-ar",
                 "48000",
                 "-ac",
-                "1",
+                "2",
                 "-c:a",
                 "pcm_s16le",
                 str(out_wav),
