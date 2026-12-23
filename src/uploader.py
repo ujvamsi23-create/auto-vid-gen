@@ -37,6 +37,7 @@ class PublishReport:
     instagram_url: str | None = None
     errors: list[str] | None = None
     quota_or_policy_halt: bool = False
+    upload_cooldown_hours: float = 0.0
 
 
 class Uploader:
@@ -47,7 +48,7 @@ class Uploader:
         self.logger = logger
 
     def upload_youtube_short(self, video_path: Path, package: dict[str, Any], mark_sending: Callable[[], None] = lambda: None) -> str:
-        """Upload vertical video to YouTube Shorts using OAuth2 refresh token flow."""
+        """Upload a documentary or a Short to YouTube."""
         if not (
             self.settings.youtube_client_id
             and self.settings.youtube_client_secret
@@ -116,7 +117,7 @@ class Uploader:
         media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
-        self.logger.info("Uploading '%s' to YouTube Shorts...", title)
+        self.logger.info("Uploading '%s' to YouTube as a %s...", title, "long-form video" if is_longform else "Short")
         response = None
         mark_sending()
         while response is None:
@@ -263,6 +264,14 @@ class Uploader:
                                          "AND url IS NULL", (name, fingerprint)).fetchone()
                     if pending:
                         message += f" Verify publication manually before retrying SHA256 {fingerprint}."
+                    low_msg = message.lower()
+                    is_daily_upload_cap = (
+                        "uploadlimitexceeded" in low_msg
+                        or "dailylimitexceeded" in low_msg
+                        or "exceeded the number of videos" in low_msg
+                    )
+                    if is_daily_upload_cap:
+                        report.upload_cooldown_hours = 6.0
                     if pending or status in {401, 403, 429} or any(
                         word in str(exc).lower() for word in ("quota", "policy", "copyright")
                     ):

@@ -75,6 +75,22 @@ class HistoryDB:
                 """
             )
 
+    def deferred_documentaries(self, draft: dict | None = None) -> set[str]:
+        """Keep rejected drafts out of automatic topic selection for one day."""
+        now = datetime.now(timezone.utc).timestamp()
+        key = "deferred_documentaries_v1"
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM pipeline_state WHERE key=?", (key,)).fetchone()
+            items = json.loads(row[0]) if row else {}
+            fresh = {topic: data for topic, data in items.items() if data["until"] > now}
+            if draft is not None:
+                fresh[draft["dossier"]["topic"]] = {"until": now + 86400, "draft": draft}
+                conn.execute("DELETE FROM pipeline_state WHERE key='longform_draft_v1'")
+            if fresh != items:
+                conn.execute("INSERT OR REPLACE INTO pipeline_state(key,value,updated_at) "
+                             "VALUES(?,?,CURRENT_TIMESTAMP)", (key, json.dumps(fresh)))
+        return set(fresh)
+
     def get_recent_topics(self, limit: int = 100) -> list[str]:
         """Return recent topics to guide LLM prompt novelty and similarity checks."""
         with self._connect() as conn:
@@ -88,6 +104,27 @@ class HistoryDB:
         """Check exact hash match and fuzzy similarity against past topics."""
         topic_hash = compute_topic_hash(topic)
         norm_candidate = normalize_topic(topic)
+        stopwords = {
+            "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "that", "this",
+            "why", "how", "what", "when", "your", "you", "about", "from", "into", "still", "never",
+            "does", "really", "actually", "secretly", "right", "now", "every", "are", "is", "it",
+            "its", "their", "our", "all", "can", "will", "not", "truth",
+        }
+        def _stems(text: str) -> set[str]:
+            out: set[str] = set()
+            for w in normalize_topic(text).split():
+                if len(w) <= 2 or w in stopwords:
+                    continue
+                if w in {"lies", "lying", "lied"}:
+                    w = "lie"
+                elif w.endswith("ying"):
+                    w = w[:-4] + "ie"
+                elif w.endswith("ies"):
+                    w = w[:-3] + "y"
+                out.add(w[:5] if len(w) > 5 else w)
+            return out
+
+        cand_tokens = _stems(topic)
 
         with self._connect() as conn:
             exact = conn.execute(
@@ -98,13 +135,22 @@ class HistoryDB:
                 return True
 
             recent_rows = conn.execute(
-                "SELECT topic FROM episodes ORDER BY id DESC LIMIT 200"
+                "SELECT topic, title FROM episodes ORDER BY id DESC LIMIT 200"
             ).fetchall()
 
         for row in recent_rows:
-            ratio = SequenceMatcher(None, norm_candidate, normalize_topic(row["topic"])).ratio()
+            prev_norm = normalize_topic(row["topic"])
+            ratio = SequenceMatcher(None, norm_candidate, prev_norm).ratio()
             if ratio >= similarity_threshold:
                 return True
+            if len(cand_tokens) >= 2:
+                for col in ("topic", "title"):
+                    other_tokens = _stems(row[col])
+                    if len(other_tokens) >= 2:
+                        shared = len(cand_tokens & other_tokens)
+                        union = len(cand_tokens | other_tokens)
+                        if shared >= 2 and union and (shared / union) >= 0.45:
+                            return True
         return False
 
     def reserve_episode(self, run_id: str, package: dict[str, Any]) -> None:
@@ -285,3 +331,40 @@ class HistoryDB:
                 """,
                 (reason, now),
             )
+
+    def set_upload_cooldown(self, hours: float, reason: str = "") -> None:
+        """Pause uploads cleanly for a bounded cooldown when YouTube hits daily upload limits."""
+        until = (datetime.now(timezone.utc) + timedelta(hours=max(0.5, hours))).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pipeline_state (key, value, updated_at)
+                VALUES ('upload_cooldown_until', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (until, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO pipeline_state (key, value, updated_at)
+                VALUES ('upload_cooldown_reason', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (reason[:300], now),
+            )
+
+    def get_upload_cooldown_remaining(self) -> float:
+        """Return remaining cooldown seconds if YouTube upload rate limit is active, else 0.0."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM pipeline_state WHERE key = 'upload_cooldown_until'"
+            ).fetchone()
+        if row is None or not row["value"]:
+            return 0.0
+        try:
+            until_dt = datetime.fromisoformat(row["value"])
+        except ValueError:
+            return 0.0
+        remaining = (until_dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, remaining)

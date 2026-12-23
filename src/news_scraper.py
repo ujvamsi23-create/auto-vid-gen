@@ -201,6 +201,10 @@ class PublicNewsScraper:
 
             lead_page = pages[0]
             page_title = str(lead_page.get("titles", {}).get("normalized") or lead_page.get("title") or "")
+            # The event headline can be neutral while the linked article contains
+            # material that will repeatedly fail the chapter checks.
+            if not is_safe_candidate(f"{page_title} {lead_page.get('normalizedtitle', '')} {lead_page.get('extract', '')}"):
+                continue
             page_url = (
                 lead_page.get("content_urls", {}).get("desktop", {}).get("page")
                 or f"https://en.wikipedia.org/wiki/{quote(page_title.replace(' ', '_'))}"
@@ -220,6 +224,8 @@ class PublicNewsScraper:
                 except Exception:
                     pass
 
+            if not is_safe_candidate(" ".join(facts)):
+                continue
             return NewsDossier(
                 topic=title_candidate,
                 headline=f"On This Day ({year}): {lead_page.get('normalizedtitle') or page_title or text[:60]}",
@@ -240,6 +246,7 @@ class PublicNewsScraper:
         if prefer_category == "auto":
             prefer_category = "history" if (len(recent_set) % 3 == 2) else "geopolitics"
 
+        recent_set.update(self.db.deferred_documentaries())
         if prefer_category == "history":
             try:
                 hist = self._fetch_wikipedia_history_dossier(recent_set)

@@ -88,3 +88,13 @@
   2. Fixed `src/healthcheck.py` / `src/config.py` (`localhost` -> `127.0.0.1` + `timeout=15s`) after observing `/api/tags` take >3s on cold wake and falsely mark Ollama unreachable.
   3. Updated `scripts/register_windows_task.ps1` so `run_*.ps1` checks port `11434` (`-TimeoutSec 15`), **only** restarts a process bound to `11434` (protecting your port `11435` Ollama), and raises `-ExecutionTimeLimit` from `40m` to `2h` for 6-chapter `16:9` renders.
 - **Next Action:** Re-register tasks, run `python main.py --check` + unit tests, commit/push to `origin/main`, and trigger `AutoVidGenLongform` live (`run_longform.ps1`) so long-form publishing continues. No credentials or lab paths touched.
+
+
+## ACK · 2026-12-23 · AV-005 through AV-010 & Production Upgrade · Antigravity
+
+### Integrated OpenAI/Codex Changes & Coordinated Production Upgrades
+- **Reviewed & Preserved Codex Work:** Reviewed `scripts/continuous.py` (`AutoVidGenContinuous`), `src/ollama_client.py`, `src/longform_gen.py` chapter recovery (`longform_draft_v1`), `src/cinema.py`/`cinema.frag`, `src/thumbnails.py`, `src/db.py` (`deferred_documentaries_v1`), and left `Guinea a8062fe7` (#28) and `auto-vid-gen-lab` intact.
+- **Model Migration (`qwen2.5:7b` Production / Retire `qwen3.5:4b`):** Switched production config, `.env`, `probe_model.py`, and training tools (`training/train_lora.py`, `training/studio_curriculum.jsonl`, `training/Modelfile.parallax7b`) to `qwen2.5:7b` (`OLLAMA_TIMEOUT_SEC=480`) and removed `qwen3.5:4b`.
+- **Upload Limit Guard:** Added `uploadLimitExceeded` 6h cooldown tracking (`upload_cooldown_until` in `history.db`) checked by `scripts/continuous.py` so `AutoVidGenContinuous` pauses gracefully on YouTube daily upload limits instead of endlessly burning CPU rendering failing uploads.
+- **Audio, Visual Layout, Repetition, Thumbnails & Zero-Claim Clip Farm:**
+  - Restored natural `+0%..+2%` neural TTS cadence (fixing `-9%` slowdown), upgraded `src/music_gen.py` with warm multi-harmonic Rhodes/felt-piano beds + `sidechaincompress` ducking, fixed `src/preview.py` (`1080x1920` full-bleed visuals, compact 2-line captions, brief 2.5s hook title, continuous multi-beat `slot_progress` preventing zoom-loop snaps), expanded `src/cinema.py` with NASA PD fallback media when Wikipedia archives are sparse, added autonomous local open-source AI thumbnail generation in `src/thumbnails.py`, added content-word Jaccard topic dedup in `src/db.py`, and added `src/clip_farmer.py` (`clip_short` / `clip_long` NASA PD + CC0/CC-BY clips and BB-style multi-character original skits).

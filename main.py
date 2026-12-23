@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 from src.api_server import start_dashboard_server
 from src.catchup import acquire_pipeline_lock, run_startup_catchup
+from src.clip_farmer import ClipFarmGenerator, render_clip_farm
 from src.config import Settings, get_settings
 from src.db import HistoryDB
 from src.healthcheck import run_preflight, summarize_preflight
@@ -24,6 +25,7 @@ from src.logger import setup_logger
 from src.longform_gen import LongformScriptGenerator
 from src.longform_renderer import render_longform
 from src.notifier import Notifier
+from src.thumbnails import after_publish
 from src.script_gen import ScriptGenerator
 from src.storage_cleaner import cleanup_published_videos, delete_video_file
 from src.uploader import Uploader
@@ -83,6 +85,7 @@ class PipelineRunner:
         self.db = HistoryDB(settings.db_path)
         self.script_gen = ScriptGenerator(settings, self.db, self.logger)
         self.longform_gen = LongformScriptGenerator(settings, self.db, self.logger)
+        self.clip_farmer = ClipFarmGenerator(settings, self.db, self.logger)
         self.uploader = Uploader(settings, self.logger)
         self.notifier = Notifier(settings, self.logger)
 
@@ -116,12 +119,19 @@ class PipelineRunner:
         run_succeeded = False
         try:
             if self.video_format == "longform":
-                @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
-                def step_longform_script() -> dict[str, Any]:
-                    return self.longform_gen.generate_longform_package(run_id)
+                # The generator retries individual segments and persists validated chapters.
+                package = self.longform_gen.generate_longform_package(run_id)
 
-                package = step_longform_script()
-                final_mp4 = render_longform(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
+                # Retry an interrupted encoder with the already reserved chapters.
+                # Never repeat generation, reservation, or publication here.
+                @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
+                def step_longform_render() -> Path:
+                    return render_longform(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
+
+                final_mp4 = step_longform_render()
+            elif self.video_format in {"clip_short", "clip_long"}:
+                package = self.clip_farmer.generate_package(run_id, video_format=self.video_format)
+                final_mp4 = render_clip_farm(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
             else:
                 @retry_with_backoff(max_attempts=2, base_delay_sec=5.0, logger_getter=lambda: self.logger)
                 def step_script() -> dict[str, Any]:
@@ -176,6 +186,13 @@ class PipelineRunner:
             report = self.uploader.publish_all(final_mp4, package)
             if report.quota_or_policy_halt:
                 self.db.set_halt(True, "; ".join(report.errors or ["Quota or policy limit reached"]))
+            else:
+                cooldown = getattr(report, "upload_cooldown_hours", 0.0)
+                if isinstance(cooldown, (int, float)) and cooldown > 0:
+                    self.db.set_upload_cooldown(
+                        cooldown,
+                        "; ".join(report.errors or ["YouTube daily upload limit reached"]),
+                    )
 
             if report.errors:
                 status = "PARTIAL_PUBLISHED" if (report.youtube_url or report.instagram_url) else "UPLOAD_FAILED"
@@ -202,6 +219,8 @@ class PipelineRunner:
                 youtube_url=report.youtube_url,
                 instagram_url=report.instagram_url,
             )
+            if (self.video_format in {"longform", "clip_long"} or package.get("format") == "16:9") and report.youtube_url:
+                after_publish(self.settings, run_id, self.logger)
             if self.settings.cleanup_video_after_upload and report.youtube_url:
                 delete_video_file(final_mp4, self.logger)
                 self.db.clear_video_path(run_id)
@@ -276,9 +295,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-upload", action="store_true", help="Render MP4 locally without uploading.")
     parser.add_argument(
         "--format",
-        choices=("short", "longform"),
+        choices=("short", "longform", "clip_short", "clip_long"),
         default="short",
-        help="Video format: 9:16 short or 16:9 geopolitical/historical longform documentary.",
+        help="Video format: 9:16 short, 16:9 documentary, or claim-free clip_short/clip_long.",
     )
     return parser.parse_args(argv)
 

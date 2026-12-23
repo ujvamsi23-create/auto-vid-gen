@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from src.catchup import build_catchup_formats, retry_missed_uploads
+from src.clip_farmer import ClipFarmGenerator
 from src.config import Settings
 from src.db import HistoryDB, compute_topic_hash, normalize_topic
 from src.longform_renderer import _fmt_chapter_ts
@@ -22,7 +23,7 @@ from src.media_utils import (
     create_gradient_backdrop,
     ken_burns_crop,
 )
-from src.music_gen import generate_ambient_music
+from src.music_gen import build_voice_bgm_filter, generate_ambient_music
 from src.news_scraper import PublicNewsScraper, extract_article_paragraphs
 from src.notifier import Notifier
 from src.preview import _theme_for_story, _voice_for_genre
@@ -30,6 +31,7 @@ from src.safety_filter import SafetyPolicyError, is_safe_candidate, validate_pac
 from src.script_gen import ScriptGenerator
 from src.seed_ingestor import SeedIngestor
 from src.storage_cleaner import cleanup_published_videos
+from src.thumbnails import check_image, generate_open_source_thumbnail
 from src.uploader import Uploader
 
 
@@ -387,6 +389,55 @@ class TestHistoryAndValidation(unittest.TestCase):
             self.assertEqual(retried, 1)
             self.assertFalse(mp4.exists())
             self.assertEqual(db.get_recent_published_counts_24h(), (0, 1))
+
+    def test_jaccard_dedup_cooldown_thumbnail_and_clip_farm(self) -> None:
+        self.assertIn("sidechaincompress", build_voice_bgm_filter())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = HistoryDB(root / "history.db")
+            db.reserve_episode("ep-1", {"topic": "Why Your Brain Lies About Truth", "title": "Brain Lies"})
+            self.assertTrue(db.is_duplicate_topic("Your Brain Is Lying To You Right Now"))
+            self.assertFalse(db.is_duplicate_topic("Deep Ocean Vent Chemistry"))
+
+            db.set_upload_cooldown(2.0, "uploadLimitExceeded")
+            self.assertGreater(db.get_upload_cooldown_remaining(), 3600.0)
+
+            settings = Settings(data_dir=root, db_path=root / "history.db", enable_youtube_upload=True, ollama_model="qwen2.5:7b")
+            rid = "55555555-5555-5555-5555-555555555555"
+            db.reserve_episode(rid, {
+                "topic": "Panama Canal lock engineering",
+                "title": "How Giant Locks Lift Ships",
+                "format": "16:9",
+                "chapters": [{"chapter_title": "Gravity Water Gates"}],
+            })
+            job = {"run": rid, "title": "How Giant Locks Lift Ships", "topic": "Panama Canal", "chapters": ["Gravity Water Gates"], "artwork": None}
+            with patch("src.thumbnails._design_thumbnail_concept", return_value={"line1": "GIANT LOCKS", "line2": "LIFT SHIPS", "query": "canal", "accent": "#FACC15"}), \
+                 patch("src.thumbnails._fetch_open_source_cover_image", return_value=create_gradient_backdrop(1280, 720, "#070c1a", "#38bdf8")):
+                out_jpg = generate_open_source_thumbnail(settings, job)
+            self.assertIsNotNone(out_jpg)
+            check_image(out_jpg.read_bytes())
+
+            db.reserve_episode("ep-3", {"topic": "Quantum lasers", "title": "Lasers"})
+            gen = ClipFarmGenerator(settings, db, logging.getLogger(__name__))
+            skit = {
+                "topic": "Smart fridge charging rent",
+                "title": "When Your Fridge Wants Tips",
+                "description": "Original comedy skit.",
+                "hashtags": ["#comedy", "#shorts"],
+                "clip_query": "retro kitchen robot",
+                "dialogue": [
+                    {"speaker": "ROHAN", "line": "Why did my smart fridge lock the milk?"},
+                    {"speaker": "NOVA", "line": "Please select a twenty percent cooling tip."},
+                    {"speaker": "MISHRA", "line": "In my day ice stayed quiet!"},
+                    {"speaker": "ROHAN", "line": "Just open the door!"},
+                    {"speaker": "NOVA", "line": "Compliment accepted. Cooling paused."},
+                    {"speaker": "MISHRA", "line": "Unplug it immediately."},
+                ],
+            }
+            with patch("src.clip_farmer.generate_ollama", return_value={"response": json.dumps(skit)}):
+                pkg = gen.generate_package("clip-run-1", video_format="clip_short")
+            self.assertTrue(pkg["is_clip_farm"])
+            self.assertEqual(pkg["format"], "9:16")
 
 
 if __name__ == "__main__":

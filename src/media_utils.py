@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import subprocess
+import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -99,6 +101,14 @@ async def _edge_stream_with_boundaries(
     return words
 
 
+def _polish_tts_text(text: str) -> str:
+    """Normalize punctuation and pauses so neural TTS speaks with natural cadence."""
+    cleaned = re.sub(r"\s*[—–]\s*", ", ", str(text or ""))
+    cleaned = re.sub(r"\(([^)]+)\)", r", \1,", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def synthesize_continuous_speech(
     *,
     full_text: str,
@@ -111,35 +121,42 @@ def synthesize_continuous_speech(
     out_wav_name: str = "voice.wav",
 ) -> tuple[Path, list[TimedBeat], float]:
     """Synthesize continuous full-sentence audio with zero inter-line gaps and exact caption timings."""
+    full_text = _polish_tts_text(full_text)
     wav_path = root / out_wav_name
     mp3_path = root / f"{out_wav_name}.mp3"
     words: list[tuple[str, float, float]] = []
 
     used_edge = False
-    try:
-        words = asyncio.run(_edge_stream_with_boundaries(full_text, mp3_path, voice=voice, rate=rate))
-        if mp3_path.exists() and mp3_path.stat().st_size > 512:
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(mp3_path),
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav_path),
-                ],
-                check=True,
-            )
-            used_edge = True
-    except Exception as exc:
-        print(f"Continuous edge-tts unavailable ({exc}); falling back to continuous Windows speech.")
+    last_exc: Exception | None = None
+    for edge_try in range(3):
+        try:
+            words = asyncio.run(_edge_stream_with_boundaries(full_text, mp3_path, voice=voice, rate=rate))
+            if mp3_path.exists() and mp3_path.stat().st_size > 512:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(mp3_path),
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(wav_path),
+                    ],
+                    check=True,
+                )
+                used_edge = True
+                break
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(1.2 * (edge_try + 1))
+    if not used_edge and last_exc is not None:
+        print(f"Continuous edge-tts unavailable ({last_exc}); falling back to continuous Windows speech.")
 
     if not used_edge:
         (root / "full_text.txt").write_text(full_text, encoding="utf-8")
@@ -236,7 +253,7 @@ def fetch_public_visuals(
                     "gsrlimit": 6,
                     "prop": "pageimages",
                     "piprop": "thumbnail",
-                    "pithumbsize": 1280,
+                    "pithumbsize": 1600,
                     "format": "json",
                 },
                 headers=headers,

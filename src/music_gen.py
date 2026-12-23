@@ -1,4 +1,4 @@
-"""Procedural cinematic ambient music synthesizer & custom BGM loader (zero buzz/static)."""
+"""Studio-textured musical background synthesizer, custom BGM loader, and sidechain vocal mix filter."""
 
 from __future__ import annotations
 
@@ -11,50 +11,95 @@ from pathlib import Path
 import numpy as np
 
 
-# Musical chord progressions (root + triad/7th in Hz) for warm, non-intrusive background beds.
-PROGRESSIONS: dict[str, list[tuple[float, ...]]] = {
-    "sci-fi": [
-        (220.00, 261.63, 329.63, 392.00),  # Am7
-        (174.61, 220.00, 261.63, 329.63),  # Fmaj7
-        (130.81, 196.00, 261.63, 329.63),  # Cmaj7
-        (196.00, 246.94, 293.66, 392.00),  # G6
-    ],
-    "mystery": [
-        (146.83, 174.61, 220.00, 261.63),  # Dm7
-        (116.54, 174.61, 233.08, 293.66),  # Bbmaj7
-        (196.00, 233.08, 293.66, 349.23),  # Gm7
-        (220.00, 277.18, 329.63, 440.00),  # A
-    ],
-    "history": [
-        (130.81, 196.00, 261.63, 329.63),  # Cmaj7
-        (196.00, 246.94, 293.66, 392.00),  # G
-        (220.00, 261.63, 329.63, 440.00),  # Am
-        (174.61, 220.00, 261.63, 349.23),  # F
-    ],
-    "geopolitics": [
-        (146.83, 220.00, 261.63, 329.63),  # Dm9
-        (196.00, 246.94, 293.66, 349.23),  # G7sus
-        (130.81, 196.00, 261.63, 329.63),  # Cmaj7
-        (164.81, 196.00, 246.94, 329.63),  # Em7
-    ],
+# Expressive jazz/cinematic chord voicings (Hz) grouped by mood.
+PROGRESSIONS: dict[str, tuple[float, list[tuple[float, ...]]]] = {
+    "sci-fi": (
+        4.2,
+        [
+            (220.00, 261.63, 329.63, 392.00, 493.88),  # Am9
+            (174.61, 220.00, 261.63, 329.63, 392.00),  # Fmaj9
+            (146.83, 174.61, 220.00, 261.63, 329.63),  # Dm9
+            (164.81, 196.00, 246.94, 293.66, 392.00),  # Em7
+        ],
+    ),
+    "mystery": (
+        4.5,
+        [
+            (146.83, 174.61, 220.00, 261.63, 329.63),  # Dm9
+            (116.54, 174.61, 220.00, 261.63, 349.23),  # Bbmaj7(#11)
+            (196.00, 233.08, 293.66, 349.23, 440.00),  # Gm9
+            (220.00, 261.63, 329.63, 415.30, 493.88),  # Am(maj9) tension
+        ],
+    ),
+    "history": (
+        4.0,
+        [
+            (130.81, 196.00, 246.94, 293.66, 329.63),  # Cmaj9
+            (196.00, 246.94, 293.66, 329.63, 392.00),  # G6/9
+            (220.00, 261.63, 329.63, 392.00, 493.88),  # Am9
+            (174.61, 220.00, 261.63, 329.63, 392.00),  # Fmaj9
+        ],
+    ),
+    "geopolitics": (
+        4.4,
+        [
+            (146.83, 220.00, 261.63, 329.63, 349.23),  # Dm11
+            (196.00, 246.94, 293.66, 349.23, 440.00),  # G9sus4
+            (130.81, 196.00, 246.94, 293.66, 329.63),  # Cmaj9
+            (164.81, 196.00, 246.94, 293.66, 329.63),  # Em7
+        ],
+    ),
+    "comedy": (
+        3.2,
+        [
+            (196.00, 246.94, 293.66, 329.63, 440.00),  # G6/9 upbeat
+            (164.81, 196.00, 246.94, 293.66, 392.00),  # Em7
+            (130.81, 196.00, 246.94, 293.66, 329.63),  # Cmaj9
+            (146.83, 220.00, 261.63, 329.63, 392.00),  # D9sus
+        ],
+    ),
 }
 
 
+def build_voice_bgm_filter(voice_input_idx: int = 1, bgm_input_idx: int = 2, bgm_volume: float = 0.085) -> str:
+    """Return a clean sidechain-ducked broadcast mix filter with zero static drone."""
+    return (
+        f"[{voice_input_idx}:a]aresample=48000,highpass=f=85,"
+        "equalizer=f=3100:width_type=o:width=1.2:g=2.0,"
+        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=160,asplit=2[voice][voice_sc];"
+        f"[{bgm_input_idx}:a]aresample=48000,lowpass=f=4600,volume={bgm_volume:.3f}[bgm_raw];"
+        "[bgm_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=3.5:attack=40:release=340[bgm_ducked];"
+        "[voice][bgm_ducked]amix=inputs=2:duration=first:normalize=0,"
+        "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
+    )
+
+
+def _warm_rhodes_tone(freq: float, t: np.ndarray, warmth: float = 0.25) -> np.ndarray:
+    """Generate a mellow Rhodes-style fundamental + soft 2nd/3rd harmonics with slight vibrato."""
+    lfo = 1.0 + 0.0018 * np.sin(2.0 * np.pi * 2.4 * t)
+    f = freq * lfo
+    base = np.sin(2.0 * np.pi * f * t)
+    h2 = warmth * np.sin(2.0 * np.pi * (2.0 * f) * t) * np.exp(-1.4 * t)
+    h3 = (warmth * 0.35) * np.sin(2.0 * np.pi * (3.0 * f) * t) * np.exp(-2.8 * t)
+    return base + h2 + h3
+
+
 def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sample_rate: int = 48000) -> Path:
-    """Synthesize a clean, warm musical pad + soft plucked arpeggio bed with ADSR envelopes."""
+    """Synthesize a rich felt-piano / warm Rhodes progression + subtle bass pulse (zero raw sine buzz)."""
     total_samples = max(sample_rate, int(round(duration_sec * sample_rate)))
-    t = np.linspace(0.0, duration_sec, total_samples, endpoint=False, dtype=np.float32)
     mix = np.zeros(total_samples, dtype=np.float32)
 
     key = genre.strip().lower()
     if key in {"cosmos", "future-tech", "psychology", "explainer"}:
-        chords = PROGRESSIONS["sci-fi"]
+        prog_key = "sci-fi"
     elif key in {"current_affairs"}:
-        chords = PROGRESSIONS["geopolitics"]
+        prog_key = "geopolitics"
+    elif key in {"comedy", "clip_short", "clip_long", "comedy_skit"}:
+        prog_key = "comedy"
     else:
-        chords = PROGRESSIONS.get(key, PROGRESSIONS["history"])
+        prog_key = key if key in PROGRESSIONS else "history"
 
-    bar_sec = 4.0
+    bar_sec, chords = PROGRESSIONS[prog_key]
     num_bars = max(1, int(np.ceil(duration_sec / bar_sec)))
 
     for bar in range(num_bars):
@@ -68,44 +113,48 @@ def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sampl
         lt = np.linspace(0.0, end_s - start_s, seg_len, endpoint=False, dtype=np.float32)
         chord = chords[bar % len(chords)]
 
-        # Smooth pad envelope (0.6s swell in, gentle release at bar end)
-        atk = min(int(0.6 * sample_rate), seg_len // 3)
-        rel = min(int(0.8 * sample_rate), seg_len // 3)
-        env = np.ones(seg_len, dtype=np.float32)
+        # Warm electric piano swell per chord bar
+        atk = min(int(0.28 * sample_rate), seg_len // 4)
+        rel = min(int(0.75 * sample_rate), seg_len // 3)
+        env = np.exp(-0.22 * lt).astype(np.float32)
         if atk > 0:
-            env[:atk] = np.linspace(0.0, 1.0, atk, dtype=np.float32)
+            env[:atk] *= np.linspace(0.0, 1.0, atk, dtype=np.float32)
         if rel > 0:
-            env[-rel:] = np.linspace(1.0, 0.25, rel, dtype=np.float32)
+            env[-rel:] *= np.linspace(1.0, 0.18, rel, dtype=np.float32)
 
-        # Warm sub-octave bass + lush pure-tone chord pad (no harsh harmonics/buzz)
-        pad = 0.28 * np.sin(2.0 * np.pi * (chord[0] * 0.5) * lt)
-        for freq in chord:
-            pad += 0.16 * np.sin(2.0 * np.pi * freq * lt)
-            pad += 0.04 * np.sin(2.0 * np.pi * (freq * 1.003) * lt)  # subtle chorus warmth
-        mix[i0:i1] += pad * env
+        # Warm sub-octave bass root + lush multi-harmonic chord pad
+        bass = 0.30 * np.sin(2.0 * np.pi * (chord[0] * 0.5) * lt) * np.exp(-0.35 * lt)
+        pad = np.zeros(seg_len, dtype=np.float32)
+        for voice_idx, freq in enumerate(chord):
+            detune = 1.0 + (0.0022 if voice_idx % 2 == 0 else -0.0018)
+            pad += 0.13 * _warm_rhodes_tone(freq * detune, lt, warmth=0.20)
+        mix[i0:i1] += (bass + pad) * env
 
-        # Gentle melodic bell/piano plucks on beats inside the bar
-        for step, note_freq in enumerate(chord):
-            note_start_s = start_s + step * (bar_sec / len(chord))
-            if note_start_s >= duration_sec - 0.3:
+        # Soft pulsing felt-piano / muted marimba motif across each bar (keeps rhythm fresh)
+        motif_order = (0, 2, 1, 3, 4, 2) if prog_key == "comedy" else (0, 2, 4, 3)
+        step_sec = bar_sec / len(motif_order)
+        for step_idx, note_idx in enumerate(motif_order):
+            note_freq = chord[note_idx % len(chord)]
+            note_start_s = start_s + step_idx * step_sec
+            if note_start_s >= duration_sec - 0.25:
                 break
             n0 = int(note_start_s * sample_rate)
-            note_dur = min(1.8, duration_sec - note_start_s)
+            note_dur = min(1.65, duration_sec - note_start_s)
             n_len = int(note_dur * sample_rate)
-            if n_len <= 100 or n0 + n_len > total_samples:
+            if n_len <= 120 or n0 + n_len > total_samples:
                 continue
             nt = np.linspace(0.0, note_dur, n_len, endpoint=False, dtype=np.float32)
-            p_atk = min(int(0.025 * sample_rate), n_len // 4)
-            p_env = np.exp(-2.8 * nt).astype(np.float32)
+            p_atk = min(int(0.018 * sample_rate), n_len // 5)
+            p_env = np.exp(-3.1 * nt).astype(np.float32)
             if p_atk > 0:
                 p_env[:p_atk] *= np.linspace(0.0, 1.0, p_atk, dtype=np.float32)
-            # Soft bell-piano tone (fundamental + gentle 2nd harmonic)
-            pluck = (0.22 * np.sin(2.0 * np.pi * (note_freq * 2.0) * nt) + 0.05 * np.sin(2.0 * np.pi * (note_freq * 4.0) * nt)) * p_env
-            mix[n0 : n0 + n_len] += pluck
+            note_tone = 0.20 * _warm_rhodes_tone(note_freq * 2.0, nt, warmth=0.28) * p_env
+            mix[n0 : n0 + n_len] += note_tone
 
-    # Master fade-in (1.2s) and fade-out (2.5s) + gentle normalization
-    fade_in = min(int(1.2 * sample_rate), total_samples // 4)
-    fade_out = min(int(2.5 * sample_rate), total_samples // 3)
+    # Gentle organic soft-clipping warmth + master fade-in/out
+    mix = np.tanh(mix * 0.9).astype(np.float32)
+    fade_in = min(int(1.0 * sample_rate), total_samples // 5)
+    fade_out = min(int(2.2 * sample_rate), total_samples // 3)
     if fade_in > 0:
         mix[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
     if fade_out > 0:
@@ -113,7 +162,7 @@ def generate_ambient_music(duration_sec: float, genre: str, out_wav: Path, sampl
 
     peak = float(np.max(np.abs(mix)))
     if peak > 0:
-        mix = (mix / peak) * 0.65
+        mix = (mix / peak) * 0.70
 
     pcm = np.clip(mix * 32767.0, -32767, 32767).astype("<i2")
     with wave.open(str(out_wav), "wb") as wf:
@@ -131,7 +180,7 @@ def prepare_background_music(
     ffmpeg: str,
     base_dir: Path | None = None,
 ) -> Path:
-    """Use a custom track from assets/bgm if available, otherwise generate clean procedural music."""
+    """Use a custom track from assets/bgm if available, otherwise generate warm studio music."""
     out_wav = root / "bgm.wav"
     bgm_override = os.getenv("BGM_PATH", "").strip()
     candidates: list[Path] = []
@@ -158,9 +207,11 @@ def prepare_background_music(
                 "-i",
                 str(chosen),
                 "-t",
-                f"{duration_sec:.3f}",
+                f"{duration_sec:.2f}",
                 "-af",
-                f"aresample=48000,afade=t=in:st=0:d=1.2,afade=t=out:st={fade_start:.2f}:d=2.5",
+                f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_start:.2f}:d=2.2",
+                "-ar",
+                "48000",
                 "-ac",
                 "1",
                 "-c:a",
@@ -171,4 +222,4 @@ def prepare_background_music(
         )
         return out_wav
 
-    return generate_ambient_music(duration_sec, genre, out_wav)
+    return generate_ambient_music(duration_sec=duration_sec, genre=genre, out_wav=out_wav)

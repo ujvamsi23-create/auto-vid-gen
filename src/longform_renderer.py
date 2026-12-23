@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import math
 import os
 import shutil
 import subprocess
 import tempfile
 import wave
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -25,7 +29,7 @@ from src.media_utils import (
     ken_burns_crop,
     synthesize_continuous_speech,
 )
-from src.music_gen import prepare_background_music
+from src.music_gen import build_voice_bgm_filter, prepare_background_music
 
 
 FPS = 30
@@ -202,6 +206,66 @@ def _draw_dynamic_right_panel(
     d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), fill=accent)
 
 
+def _align_chapter(beats: list[TimedBeat], offset: float, duration: float, frame: int) -> list[TimedBeat]:
+    """Round on the combined audio timeline, not once per chapter."""
+    end = math.ceil((offset + duration) * FPS)
+    if not beats or end - frame < len(beats):
+        raise ValueError("Chapter has insufficient audio for its caption beats")
+    aligned = []
+    for i, beat in enumerate(beats):
+        remaining = len(beats) - i - 1
+        target = round((offset + beat.end_sec) * FPS) if remaining else end
+        stop = min(end - remaining, max(frame + 1, target))
+        aligned.append(replace(beat, frame_count=stop - frame))
+        frame = stop
+    return aligned
+
+
+def _write_frame(pipe, pixels: bytes) -> None:
+    """Unbuffered Windows pipes may accept only part of a 6 MB RGB frame."""
+    data = memoryview(pixels)
+    while data:
+        written = pipe.write(data[:1024 * 1024])
+        if not written:
+            raise BrokenPipeError(errno.EPIPE, "Video pipe closed")
+        data = data[written:]
+
+
+def _encode_video(cmd: list[str], root: Path, frames: Callable[[], Iterator[bytes]], total: int) -> Path:
+    """Retry only the video pass on a lost pipe or encoder memory failure."""
+    failures = []
+    for attempt in range(2):
+        target = root / f"longform-{attempt}.mp4"
+        # Reduce x264's frame buffering if the first process exited under load.
+        options = ["-threads", "2", "-tune", "zerolatency"] if attempt else ["-threads", "6"]
+        pipe_error = None
+        sent = 0
+        with tempfile.TemporaryFile(dir=root) as errors, subprocess.Popen(
+            [*cmd, *options, target.name], stdin=subprocess.PIPE, cwd=root, stderr=errors, bufsize=0,
+        ) as proc:
+            for pixels in frames():
+                try:
+                    _write_frame(proc.stdin, pixels)
+                except OSError as exc:
+                    pipe_error = exc
+                    break
+                sent += 1
+            proc.stdin.close()
+            code = proc.wait()
+            errors.seek(max(0, errors.tell() - 4096))
+            detail = errors.read().decode(errors="replace").strip()
+        if pipe_error is None and code == 0 and sent == total and target.is_file() and target.stat().st_size:
+            return target
+        failures.append(f"FFmpeg video pass {attempt + 1} stopped after {sent}/{total} frames "
+                        f"(exit {code}): {detail or pipe_error or 'incomplete output'}")
+        memory_error = any(msg in detail.lower() for msg in ("out of memory", "cannot allocate memory", "malloc failed"))
+        lost_pipe = pipe_error is not None and pipe_error.errno in (errno.EINVAL, errno.EPIPE)
+        if attempt or not (memory_error or (lost_pipe and not detail)):
+            raise RuntimeError("\n".join(failures)) from pipe_error
+        logging.getLogger("auto_vid_gen").warning("%s. Retrying video with smaller buffers.", failures[-1])
+        target.unlink(missing_ok=True)
+
+
 def render_longform(package: dict[str, Any], output_path: Path, settings: Settings) -> Path:
     """Render a 16:9 documentary with gapless continuous chapter speech, Ken Burns photos, and timestamps."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
@@ -209,7 +273,10 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
     if not chapters:
         raise ValueError("Long-form package has no chapters.")
 
+    cinematic = os.getenv("LONGFORM_CINEMA", "1") != "0"
     voice = settings.longform_voice or "en-GB-RyanNeural"
+    if cinematic:
+        voice = os.getenv("CINEMA_VOICE") or ("en-US-AndrewMultilingualNeural" if voice == "en-GB-RyanNeural" else voice)
     genre = str(package.get("genre", "geopolitics")).lower()
     bg, accent, secondary, dim, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
 
@@ -222,7 +289,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
         # Fetch public Wikimedia visuals for the documentary and its chapters
         queries = [str(package.get("topic", "")), str(package.get("title", ""))]
         queries.extend(str(ch.get("chapter_title", "")) for ch in chapters[:4])
-        img_paths = fetch_public_visuals(queries, root / "media", target_width=645, target_height=565, max_images=8)
+        img_paths = [] if cinematic else fetch_public_visuals(queries, root / "media", target_width=1920, target_height=1080, max_images=10)
         stage_images: list[Image.Image] = []
         for p in img_paths:
             with Image.open(p) as im:
@@ -243,13 +310,22 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 root=ch_dir,
                 ffmpeg=ffmpeg,
                 voice=voice,
-                rate="+2%",
+                rate="+0%",
                 fps=FPS,
-                words_per_beat=7,
+                words_per_beat=5,
                 out_wav_name="chapter.wav",
             )
+            # A failed neural request otherwise silently substitutes the Windows desktop voice.
+            mp3 = ch_dir / "chapter.wav.mp3"
+            if cinematic and (not mp3.is_file() or mp3.stat().st_size <= 512):
+                logging.getLogger("auto_vid_gen").warning("Retrying neural speech for chapter %d", ch_idx + 1)
+                ch_wav, ch_beats, ch_dur = synthesize_continuous_speech(
+                    full_text=str(ch["narration"]).strip(), root=ch_dir, ffmpeg=ffmpeg,
+                    voice=voice, rate="+0%", fps=FPS, words_per_beat=5, out_wav_name="chapter.wav",
+                )
             chapter_wavs.append(ch_wav)
             chapter_start_frames[ch_idx] = running_frames
+            ch_beats = _align_chapter(ch_beats, running_sec, ch_dur, running_frames)
             num_bullets = max(1, len(ch.get("on_screen_bullets") or []))
             for b_idx, beat in enumerate(ch_beats):
                 bullet_idx = int((b_idx / max(1, len(ch_beats))) * num_bullets)
@@ -280,12 +356,19 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             base_dir=Path(__file__).resolve().parent.parent,
         )
         backdrop = create_gradient_backdrop(WIDTH, HEIGHT, bg, accent, secondary)
-        audio_filter = (
-            "[1:a]aresample=48000,highpass=f=80,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180[voice];"
-            "[2:a]aresample=48000,volume=0.05[bgm];"
-            "[voice][bgm]amix=inputs=2:duration=first:normalize=0,"
-            "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
+        audio_filter = build_voice_bgm_filter(voice_input_idx=0, bgm_input_idx=1, bgm_volume=0.075)
+
+        # Finish the mix before opening the video pipe. The voice determines the
+        # mix duration and the timed beats determine the exact video duration.
+        audio_path = root / "mix.m4a"
+        mix = subprocess.run(
+            [ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(combined_wav), "-i", str(bgm_wav),
+             "-filter_complex", audio_filter,
+             "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(audio_path)],
+            capture_output=True,
         )
+        if mix.returncode:
+            raise RuntimeError("FFmpeg audio mix failed: " + mix.stderr.decode(errors="replace")[-1500:])
 
         cmd = [
             ffmpeg,
@@ -304,15 +387,11 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             "-i",
             "-",
             "-i",
-            str(combined_wav),
-            "-i",
-            str(bgm_wav),
-            "-filter_complex",
-            audio_filter,
+            str(audio_path),
             "-map",
             "0:v",
             "-map",
-            "[aout]",
+            "1:a",
             "-c:v",
             "libx264",
             "-preset",
@@ -322,23 +401,31 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             "-pix_fmt",
             "yuv420p",
             "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-shortest",
+            "copy",
             "-movflags",
             "+faststart",
-            "longform.mp4",
         ]
 
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
+        def frames() -> Iterator[bytes]:
+            slot_total_frames: dict[int, int] = {}
+            for gb_idx, (_, _, bt, _, _) in enumerate(all_beats):
+                sl = gb_idx // 3
+                slot_total_frames[sl] = slot_total_frames.get(sl, 0) + bt.frame_count
+
             frame = 0
             last_slot_img: Image.Image | None = None
             last_photo_slot = -1
+            slot_cursor: dict[int, int] = {}
             for global_beat_idx, (ch_idx, ch, beat, bullet_idx, ch_offset_sec) in enumerate(all_beats):
-                base = _draw_static_chapter_base(
+                photo_slot = global_beat_idx // 3
+                use_photo = bool(stage_images)
+                active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
+                prev_for_fade = (
+                    last_slot_img
+                    if (active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None)
+                    else None
+                )
+                base = None if active_img is not None else _draw_static_chapter_base(
                     package,
                     ch,
                     len(chapters),
@@ -347,53 +434,43 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                     draw_caption=False,
                     backdrop=backdrop,
                 )
-                photo_slot = global_beat_idx // 3
-                use_photo = bool(stage_images) and (photo_slot % 3 != 2)
-                active_img = stage_images[photo_slot % len(stage_images)] if use_photo else None
-                if active_img is not None and photo_slot != last_photo_slot and last_photo_slot >= 0 and last_slot_img is not None:
-                    prev_for_fade = last_slot_img
-                else:
-                    prev_for_fade = None
 
-                slot_frame = 0
                 for j in range(beat.frame_count):
-                    image = base.copy()
-                    d = ImageDraw.Draw(image)
                     t_sec = frame / float(FPS)
                     beat_t_sec = max(0.0, t_sec - ch_offset_sec)
-                    local_progress = j / max(1, beat.frame_count)
-                    if active_img is not None:
-                        kb = ken_burns_crop(active_img, 645, 565, progress=local_progress, variant=photo_slot)
-                        blended = blend_crossfade(prev_for_fade, kb, frame_in_slot=slot_frame, transition_frames=8)
-                        image.paste(blended, (1175, 205))
-                        d.rounded_rectangle((1175, 205, 1820, 770), 12, outline=accent, width=2)
-                        last_slot_img = blended
-                        last_photo_slot = photo_slot
-                    else:
-                        _draw_dynamic_right_panel(d, genre, global_beat_idx, frame / total_frames)
+                    cur_slot_f = slot_cursor.get(photo_slot, 0)
+                    slot_dur_f = max(1, slot_total_frames.get(photo_slot, beat.frame_count))
+                    continuous_progress = cur_slot_f / float(slot_dur_f)
 
-                    draw_audio_visualizer(
-                        d,
-                        x0=1610,
-                        y_mid=176,
-                        width=205,
-                        bar_count=18,
-                        t_sec=t_sec,
-                        accent_hex=accent,
-                        secondary_hex=secondary,
-                        max_half_height=11,
-                    )
+                    if active_img is not None:
+                        kb = ken_burns_crop(active_img, WIDTH, HEIGHT, progress=continuous_progress, variant=photo_slot)
+                        image = blend_crossfade(prev_for_fade, kb, frame_in_slot=cur_slot_f, transition_frames=10).copy()
+                        d = ImageDraw.Draw(image)
+                        last_slot_img = image.copy()
+                        last_photo_slot = photo_slot
+                        # Clean full-screen editorial header strip + compact lower subtitle bar (90% unobstructed film!)
+                        d.rectangle((0, 0, WIDTH, 68), fill="#050914")
+                        d.text((64, 34), f"{str(package.get('genre', 'GEOPOLITICS')).upper()}  ·  CH {int(ch['chapter_number']):02d}/{len(chapters):02d}  —  {ch['chapter_title'][:58]}", font=_font(24), fill=accent, anchor="lm")
+                        d.rectangle((0, 912, WIDTH, HEIGHT), fill="#050914")
+                        d.line((0, 912, WIDTH, 912), fill="#1f3454", width=2)
+                        cap_box_y = 934
+                    else:
+                        image = base.copy()
+                        d = ImageDraw.Draw(image)
+                        _draw_dynamic_right_panel(d, genre, global_beat_idx, frame / total_frames)
+                        cap_box_y = 874
+
                     draw_karaoke_caption(
                         d,
                         beat=beat,
                         t_sec=beat_t_sec,
                         box_x=130,
-                        box_y=874,
+                        box_y=cap_box_y,
                         max_width=WIDTH - 260,
-                        max_lines=2,
-                        start_size=38,
-                        min_size=26,
-                        line_spacing=1.24,
+                        max_lines=1 if active_img is not None else 2,
+                        start_size=36,
+                        min_size=24,
+                        line_spacing=1.20,
                         font_fn=_font,
                         active_hex=accent,
                         spoken_hex="#ffffff",
@@ -401,11 +478,20 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                         center=True,
                     )
                     frame += 1
-                    slot_frame += 1
-                    d.line((80, 1038, 80 + (WIDTH - 160) * frame / total_frames, 1038), fill=accent, width=8)
-                    proc.stdin.write(image.tobytes())
-            proc.stdin.close()
-            if proc.wait():
-                raise RuntimeError("FFmpeg long-form render failed")
-        (root / "longform.mp4").replace(output)
+                    slot_cursor[photo_slot] = cur_slot_f + 1
+                    d.line((80, 1054, 80 + (WIDTH - 160) * frame / total_frames, 1054), fill=accent, width=6)
+                    yield image.tobytes()
+
+        if cinematic:
+            try:
+                from src.cinema import frames as cinema_frames
+                def film():
+                    yield from cinema_frames(package, chapter_start_frames, total_frames, root, WIDTH, HEIGHT, FPS)
+                _encode_video(cmd, root, film, total_frames).replace(output)
+                return output
+            except Exception:
+                logging.getLogger("auto_vid_gen").exception("Cinema unavailable, retaining audio for standard render")
+                for attempt in range(2):
+                    (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
+        _encode_video(cmd, root, frames, total_frames).replace(output)
     return output

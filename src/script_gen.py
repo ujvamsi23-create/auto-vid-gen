@@ -5,14 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-import threading
-import time
 from typing import Any
-
-import requests
 
 from src.config import Settings
 from src.db import HistoryDB, normalize_topic
+from src.ollama_client import generate as generate_ollama
 from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.seed_ingestor import SeedIngestor
 
@@ -37,7 +34,8 @@ GENRE_PROFILES: dict[str, tuple[str, str]] = {
     ),
     "cosmos": (
         "Mind-Bending Cosmos & Physics",
-        "Open with a jaw-dropping scale comparison or cosmic paradox. Make vast space or quantum physics feel immediate and astonishing.",
+        "Open with a vivid observation grounded in established physics. Keep the title and hook factual. "
+        "Explain one observable phenomenon and how we know what causes it.",
     ),
     "future-tech": (
         "Future Tech & AI Paradoxes",
@@ -46,6 +44,57 @@ GENRE_PROFILES: dict[str, tuple[str, str]] = {
     "psychology": (
         "Human Psychology & Brain Glitches",
         "Open by calling out a relatable cognitive bias or split-second mental trap. Prove it with a quick mental test the viewer feels instantly.",
+    ),
+}
+
+GENRE_ANGLES: dict[str, tuple[str, ...]] = {
+    "sci-fi": (
+        "deep-ocean research station anomaly",
+        "orbital elevator counterweight failure",
+        "subsurface glacier biosphere probe",
+        "lunar lava tube acoustic echo",
+        "cryogenic seed vault awakening",
+        "solar sail navigation drift",
+    ),
+    "mystery": (
+        "vanished polar weather expedition",
+        "centuries-old bronze mechanism recovered at sea",
+        "unexplained acoustic hum inside desert canyons",
+        "forgotten Cold War atmospheric balloon payload",
+        "deep cave crystal growth anomaly",
+        "chartmaker island error that fooled explorers",
+    ),
+    "history": (
+        "ancient hydraulic water clock engineering",
+        "Silk Road desert wind-catcher cooling towers",
+        "polynesian stick-chart wave navigation",
+        "medieval movable type metallurgy",
+        "ancient dry-stone earthquake proofing",
+        "19th-century mechanical tide predictor",
+    ),
+    "cosmos": (
+        "tidal locking around red dwarf stars",
+        "rogue planets drifting without a sun",
+        "neutron star crust starquakes",
+        "planetary rings forming inside Roche limits",
+        "gravitational lensing Einstein crosses",
+        "diamond rain deep inside ice giants",
+    ),
+    "future-tech": (
+        "photonic chips computing with laser pulses",
+        "aerogel thermal shielding on spacecraft",
+        "biomimetic robotics inspired by octopus skin",
+        "solid-state radiative sky cooling materials",
+        "ultrasonic levitation assembly lines",
+        "self-healing microbial concrete",
+    ),
+    "psychology": (
+        "chronostasis stopped-clock optical illusion",
+        "spatial landmark memory palace compression",
+        "auditory Shepard tone endless pitch illusion",
+        "choice overload paralysis in menus",
+        "Tetris effect dream pattern carryover",
+        "cocktail-party selective hearing filter",
     ),
 }
 
@@ -97,6 +146,30 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return json.loads(cleaned)
 
 
+def _validate_starlight_claims(package: dict[str, Any]) -> None:
+    """Catch common light-travel mixups in factual Shorts before reserving a topic."""
+    text = " ".join(package[key] for key in ("topic", "title", "description", "narration"))
+    text = " ".join(text.lower().split())
+    if not re.search(r"\b(?:supernova[es]?|stars?|stellar|light[- ]years?)\b", text):
+        return
+    if re.search(
+        r"\b(?:star)?light (?:arrives?|reach(?:es)? (?:us|earth)) (?:\w+ ){0,3}before "
+        r"(?:the |a |its )?(?:event happens|star (?:dies|explodes)|supernova occurs)\b",
+        text,
+    ):
+        raise ValueError("Light from an event reaches us after it happens. Correct the title, premise and narration.")
+    if not re.search(r"\b(?:supernova[es]?|light[- ]years?|star (?:explod\w+|died|dies))\b", text):
+        return
+    if re.search(
+        r"\b(?:shock|blast)[- ]?waves? (?:will |would |can )?(?:"
+        r"(?:hits?|reach(?:es|ed)?|arrives? (?:at|on)) (?:earth|us) "
+        r"(?:today|tonight|now|at the same time as (?:the )?light)"
+        r"|(?:travels?|moves?|races?) at (?:the )?speed of light)\b",
+        text,
+    ):
+        raise ValueError("The supernova flash reaching Earth is light. Its shock wave moves much more slowly.")
+
+
 def _validate_package(pkg: dict[str, Any], expected_scenes: int, seconds: int = 60) -> None:
     """Verify structural completeness and duration constraints."""
     required_top = {"topic", "title", "description", "hashtags", "character_anchor", "narration", "scenes"}
@@ -121,8 +194,10 @@ def _validate_package(pkg: dict[str, Any], expected_scenes: int, seconds: int = 
         raise ValueError(f"Expected exactly {expected_scenes} scenes")
 
     words = str(pkg["narration"]).split()
-    if not 1.5 * seconds <= len(words) <= 3 * seconds:
-        raise ValueError(f"Narration of {len(words)} words outside target length")
+    min_words = max(45, int(1.0 * seconds))
+    max_words = max(90, int(3.0 * seconds))
+    if not min_words <= len(words) <= max_words:
+        raise ValueError(f"Narration of {len(words)} words outside target length ({min_words}-{max_words})")
     if len(_shingles(pkg["narration"])) < len(words) * 0.55:
         raise ValueError("Repetitive narration")
 
@@ -227,7 +302,6 @@ class ScriptGenerator:
         }
 
     def _call_ollama(self, prompt: str, compact: bool = False) -> str:
-        url = f"{self.settings.ollama_base_url}/api/generate"
         payload = {
             "model": self.settings.ollama_model,
             "system": SYSTEM_PROMPT,
@@ -237,31 +311,15 @@ class ScriptGenerator:
             # Release Ollama VRAM immediately so TTS and Diffusers can load cleanly.
             "keep_alive": 0,
             "options": {
-                "temperature": 0.55,
-                "num_ctx": 2048,
-                "num_predict": 450 if compact else 900,
+                "temperature": 0.6,
+                "num_ctx": 3072,
+                "num_predict": 480 if compact else 920,
             },
         }
         if self.settings.ollama_model.lower().startswith("qwen3"):
             payload["think"] = False
 
-        done_event = threading.Event()
-        started = time.monotonic()
-
-        def _heartbeat() -> None:
-            while not done_event.wait(15.0):
-                elapsed = int(time.monotonic() - started)
-                self.logger.info("Still generating script via %s (%ds elapsed)...", self.settings.ollama_model, elapsed)
-
-        ticker = threading.Thread(target=_heartbeat, daemon=True)
-        ticker.start()
-        try:
-            response = requests.post(url, json=payload, timeout=self.settings.ollama_timeout_sec)
-        finally:
-            done_event.set()
-            ticker.join(timeout=0.5)
-        response.raise_for_status()
-        data = response.json()
+        data = generate_ollama(self.settings, payload, self.logger, "Still generating script")
         if "response" not in data:
             raise RuntimeError(f"Unexpected Ollama response payload: {data}")
         return data["response"]
@@ -304,7 +362,7 @@ class ScriptGenerator:
 Genre / Niche: {active_niche}
 Language & Tone: {self.settings.language}, vivid, conversational, cinematic (never robotic or textbook-like; never start with "Welcome back" or "In today's video").{style_note}
 Target duration: {seconds} seconds.
-Narration length: {int(1.8*seconds)} to {int(2.2*seconds)} words total (strictly under {int(2.8*seconds)} words). Use short, natural spoken sentences. Open in the first 3 seconds with an irresistible hook and end with a punchy twist or thought-provoking question.
+Narration length: write 5 to 7 crisp spoken sentences totaling {max(65, int(1.5*seconds))} to {int(2.2*seconds)} words (never under {max(55, int(1.1*seconds))} words). Open in the first sentence with an irresistible curiosity hook, develop vivid stakes in the middle sentences, and end with a sharp punchy twist or question.
 {seeds_block}
 Do NOT repeat or closely resemble any of these previously covered topics:
 {avoid_block}
@@ -315,7 +373,7 @@ Return strict JSON with this exact structure:
   "title": "high-CTR curiosity title under 55 characters",
   "description": "engaging 2-sentence summary",
   "hashtags": ["#shorts", "#storytelling"],
-  "narration": "natural spoken voiceover script without stage directions"
+  "narration": "write 70 to 110 words of vivid original spoken narration here, never return these instructions"
 }}"""
         return f"""Create an original short-form video package engineered for high retention and watch-time completion.
 Genre / Niche: {active_niche}
@@ -429,11 +487,16 @@ Return strict JSON with this exact structure:
         with self.db._connect() as conn:
             index = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
         genre_key, genre_label, genre_direction = self._pick_genre(index)
+        if genre_key in GENRE_ANGLES:
+            angles = GENRE_ANGLES[genre_key]
+            angle = angles[(index // max(1, len(GENRE_PROFILES))) % len(angles)]
+            genre_direction = f"{genre_direction} Fresh subject angle for this episode: {angle}."
         technical = re.search(r"comput|programming|software|coding|algorithm", self.settings.niche, re.I) and (
             "english" in self.settings.language.lower() or self.settings.language.lower() == "en"
         )
         compact = self.settings.renderer == "windows"
         feedback = ""
+        safety_rejections = 0
 
         for attempt in range(1, max_attempts + 1):
             self.logger.info(
@@ -466,6 +529,8 @@ Return strict JSON with this exact structure:
                 if technical and isinstance(package, dict) and isinstance(package.get("narration"), str):
                     package["narration"] = package["narration"].replace("[EXAMPLE]", example)
                 _validate_package(package, self.settings.scene_count, self.settings.target_duration_sec)
+                if genre_key != "sci-fi":
+                    _validate_starlight_claims(package)
                 if technical:
                     if package["narration"].count(example) != 1:
                         raise ValueError("Use [EXAMPLE] exactly once in narration")
@@ -494,7 +559,14 @@ Return strict JSON with this exact structure:
                 validate_package_safety(package)
             except SafetyPolicyError as safety_exc:
                 self.logger.warning("Short script rejected by safety filter on attempt %d: %s", attempt, safety_exc)
-                feedback = "Choose a completely non-controversial, family-friendly, educational topic with no violence, accusations, or quotes."
+                # Repeating the same news seeds can reproduce the rejected premise on every retry.
+                inspiration_seeds = []
+                safety_rejections += 1
+                if safety_rejections >= 2:
+                    genre_key, genre_label, genre_direction = self._pick_genre(index + safety_rejections - 1)
+                feedback = "Choose a different family-friendly topic with no violence, accusations, or quotes."
+                if genre_key == "cosmos":
+                    feedback += " Choose a peaceful sky observation such as lunar phases, eclipses, or planetary orbits."
                 continue
 
             package["genre"] = genre_key

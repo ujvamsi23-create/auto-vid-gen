@@ -2,19 +2,39 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-import threading
 import time
-from typing import Any
+from dataclasses import asdict
+from typing import Any, Callable
 
 import requests
 
 from src.config import Settings
 from src.db import HistoryDB
 from src.news_scraper import NewsDossier, PublicNewsScraper
+from src.ollama_client import generate as generate_ollama
 from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.script_gen import _extract_json_object
+
+
+class SegmentError(ValueError):
+    """The model did not finish a usable outline or chapter."""
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _check_outline(outline: dict, count: int) -> None:
+    chapters = outline.get("chapters")
+    if not (_text(outline.get("title")) and _text(outline.get("description"))
+            and isinstance(outline.get("hashtags", []), list)
+            and isinstance(chapters, list) and len(chapters) == count
+            and all(isinstance(c, dict) and _text(c.get("chapter_title"))
+                    and _text(c.get("focus_angle")) for c in chapters)):
+        raise SegmentError("Incomplete documentary outline")
 
 
 LONGFORM_SYSTEM_PROMPT = """You are a neutral, advertiser-friendly documentary writer covering global geography, trade, diplomacy, and verifiable history.
@@ -33,7 +53,6 @@ class LongformScriptGenerator:
         self.scraper = PublicNewsScraper(settings, db, logger)
 
     def _call_ollama_json(self, prompt: str, schema: dict[str, Any], num_predict: int = 550) -> dict[str, Any]:
-        url = f"{self.settings.ollama_base_url}/api/generate"
         payload: dict[str, Any] = {
             "model": self.settings.ollama_model,
             "system": LONGFORM_SYSTEM_PROMPT,
@@ -50,24 +69,67 @@ class LongformScriptGenerator:
         if self.settings.ollama_model.lower().startswith("qwen3"):
             payload["think"] = False
 
-        done_event = threading.Event()
-        started = time.monotonic()
+        data = generate_ollama(self.settings, payload, self.logger, "Generating long-form segment")
+        if not isinstance(data, dict) or not _text(data.get("response")):
+            raise SegmentError("Missing Ollama response")
+        if data.get("done_reason") == "length" or data.get("done") is False:
+            raise SegmentError("Ollama stopped before completing the JSON")
+        result = _extract_json_object(data["response"])
+        if not isinstance(result, dict):
+            raise SegmentError("Expected a JSON object")
+        return result
 
-        def _heartbeat() -> None:
-            while not done_event.wait(15.0):
-                elapsed = int(time.monotonic() - started)
-                self.logger.info("Generating long-form segment via %s (%ds elapsed)...", self.settings.ollama_model, elapsed)
+    def _retry_segment(self, name: str, generate: Callable[[int], dict]) -> dict:
+        for attempt in range(3):
+            try:
+                return generate(attempt)
+            except (requests.Timeout, requests.ConnectionError, requests.HTTPError,
+                    requests.exceptions.ChunkedEncodingError, json.JSONDecodeError,
+                    SegmentError, SafetyPolicyError) as exc:
+                status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+                if isinstance(exc, requests.HTTPError) and status not in {408, 429, 500, 502, 503, 504}:
+                    raise
+                if attempt == 2:
+                    self.logger.error("%s failed after 3 attempts", name)
+                    raise
+                delay = 5 * (2 ** attempt)
+                self.logger.warning("Retrying %s only in %ds (%s, attempt %d/3)",
+                                    name, delay, status or type(exc).__name__, attempt + 2)
+                time.sleep(delay)
 
-        ticker = threading.Thread(target=_heartbeat, daemon=True)
-        ticker.start()
+    def _save_draft(self, draft: dict | None) -> None:
+        # The existing pipeline lock serializes writers across scheduled and manual jobs.
+        with self.db._connect() as conn:
+            if draft is None:
+                conn.execute("DELETE FROM pipeline_state WHERE key='longform_draft_v1'")
+            else:
+                conn.execute("INSERT OR REPLACE INTO pipeline_state(key,value,updated_at) "
+                             "VALUES('longform_draft_v1',?,CURRENT_TIMESTAMP)",
+                             (json.dumps(draft),))
+
+    def _load_draft(self, count: int, category: str) -> dict | None:
+        with self.db._connect() as conn:
+            row = conn.execute("SELECT value FROM pipeline_state WHERE key='longform_draft_v1'").fetchone()
+        if not row:
+            return None
         try:
-            resp = requests.post(url, json=payload, timeout=self.settings.ollama_timeout_sec)
-        finally:
-            done_event.set()
-            ticker.join(timeout=0.5)
-        resp.raise_for_status()
-        data = resp.json()
-        return _extract_json_object(data["response"])
+            draft = json.loads(row[0])
+            dossier = NewsDossier(**draft["dossier"])
+            outline, chapters = draft["outline"], draft["chapters"]
+            _check_outline(outline, count)
+            if (draft["category"] == category and draft["model"] == self.settings.ollama_model
+                    and 0 <= time.time() - draft["created"] < 86400
+                    and not self.db.is_duplicate_topic(dossier.topic)
+                    and isinstance(chapters, list) and len(chapters) <= count
+                    and all(c["chapter_number"] == i and _text(c["narration"])
+                            and c["chapter_title"] == outline["chapters"][i-1]["chapter_title"].strip()
+                            and _text(c["region_label"]) and isinstance(c["on_screen_bullets"], list)
+                            for i, c in enumerate(chapters, 1))):
+                return draft
+        except (TypeError, KeyError, ValueError, AttributeError):
+            self.logger.warning("Discarding unreadable documentary draft")
+        self._save_draft(None)
+        return None
 
     def _release_ollama(self) -> None:
         try:
@@ -79,7 +141,7 @@ class LongformScriptGenerator:
         except Exception:
             pass
 
-    def _generate_outline(self, dossier: NewsDossier, chapter_count: int) -> dict[str, Any]:
+    def _generate_outline(self, dossier: NewsDossier, chapter_count: int, attempt: int = 0) -> dict[str, Any]:
         facts_block = "\n".join(f"- {f[:380]}" for f in dossier.summary_facts[:8])
         schema = {
             "type": "object",
@@ -118,7 +180,9 @@ Rules:
 - Final chapter must summarize what to watch next without fabricating predictions.
 - Keep title compelling and under 75 characters. Hashtags must start with # without spaces.
 Return JSON strictly matching the schema."""
-        return self._call_ollama_json(prompt, schema=schema, num_predict=650)
+        outline = self._call_ollama_json(prompt, schema=schema, num_predict=1024 if not attempt else 1280)
+        _check_outline(outline, chapter_count)
+        return outline
 
     def _generate_chapter_body(
         self,
@@ -128,6 +192,7 @@ Return JSON strictly matching the schema."""
         total_chapters: int,
         chapter_meta: dict[str, Any],
         previous_summary: str,
+        attempt: int = 0,
     ) -> dict[str, Any]:
         facts_block = "\n".join(f"- {f[:350]}" for f in dossier.summary_facts[:6])
         schema = {
@@ -152,16 +217,61 @@ Requirements:
 - Provide 2 to 3 concise on-screen fact bullets (under 10 words each) directly grounded in the facts above.
 - Provide a short 1-3 word uppercase region/context label (e.g., "{dossier.region_hint}" or "HISTORICAL CONTEXT").
 Return JSON strictly matching the schema."""
-        return self._call_ollama_json(prompt, schema=schema, num_predict=420)
+        if attempt:
+            prompt += "\nUse fresh wording, no copied phrases, and finish the entire JSON object."
+        return self._call_ollama_json(prompt, schema=schema, num_predict=420 if not attempt else 640)
+
+    def _chapter(self, dossier: NewsDossier, outline: dict[str, Any],
+                 chapters: list[dict[str, Any]], attempt: int) -> dict[str, Any]:
+        idx = len(chapters) + 1
+        meta = outline["chapters"][idx-1]
+        body = self._generate_chapter_body(
+            dossier=dossier, outline_title=outline["title"], chapter_num=idx,
+            total_chapters=len(outline["chapters"]), chapter_meta=meta,
+            previous_summary=chapters[-1]["narration"][:220] if chapters else "", attempt=attempt,
+        )
+        bullets = body.get("on_screen_bullets")
+        if not (_text(body.get("narration")) and _text(body.get("region_label"))
+                and isinstance(bullets, list) and 2 <= len(bullets) <= 3 and all(map(_text, bullets))):
+            raise SegmentError("Incomplete chapter")
+        chapter = {
+            "chapter_number": idx, "chapter_title": meta["chapter_title"].strip(),
+            "region_label": body["region_label"].strip().upper()[:28],
+            "narration": " ".join(body["narration"].split()),
+            "on_screen_bullets": [b.strip()[:90] for b in bullets],
+        }
+        candidate = chapters + [chapter]
+        validate_package_safety({"chapters": candidate, "narration": " ".join(c["narration"] for c in candidate)},
+                                source_facts=dossier.summary_facts)
+        return chapter
 
     def generate_longform_package(self, run_id: str, prefer_category: str = "auto") -> dict[str, Any]:
-        """Scrape a fresh public dossier and generate a multi-chapter documentary package."""
-        dossier = self.scraper.gather_dossier(prefer_category=prefer_category)
+        """Continue an eligible draft or start a fresh documentary under the pipeline lock."""
         chapter_count = max(3, self.settings.longform_chapters)
-
+        draft = self._load_draft(chapter_count, prefer_category)
+        if draft:
+            dossier = NewsDossier(**draft["dossier"])
+            self.logger.info("Resuming documentary with %d completed chapters", len(draft["chapters"]))
+        else:
+            try:
+                dossier = self.scraper.gather_dossier(prefer_category=prefer_category)
+            except (requests.RequestException, RuntimeError):
+                self.logger.warning("Retrying dossier collection in 5s")
+                time.sleep(5)
+                dossier = self.scraper.gather_dossier(prefer_category=prefer_category)
         try:
-            self.logger.info("Generating %d-chapter outline for '%s'...", chapter_count, dossier.headline)
-            outline = self._generate_outline(dossier, chapter_count)
+            if not draft:
+                self.logger.info("Generating %d-chapter outline for '%s'...", chapter_count, dossier.headline)
+                outline = self._retry_segment("outline", lambda n: self._generate_outline(dossier, chapter_count, n))
+                draft = dict(dossier=asdict(dossier), outline=outline, chapters=[], category=prefer_category,
+                             created=time.time(), model=self.settings.ollama_model)
+                self._save_draft(draft)
+            outline = draft["outline"]
+            try:
+                validate_package_safety({**outline, "topic": dossier.topic})
+            except SafetyPolicyError:
+                self.db.deferred_documentaries(draft)
+                raise
 
             cleaned_tags: list[str] = []
             for tag in outline.get("hashtags", []):
@@ -171,33 +281,26 @@ Return JSON strictly matching the schema."""
             if not cleaned_tags:
                 cleaned_tags = ["#geopolitics", "#history", "#documentary"]
 
-            chapters_out: list[dict[str, Any]] = []
-            prev_recap = ""
-            raw_chapters = outline["chapters"][:chapter_count]
-            for idx, ch_meta in enumerate(raw_chapters, start=1):
+            chapters_out = draft["chapters"]
+            while len(chapters_out) < chapter_count:
+                idx = len(chapters_out) + 1
+                ch_meta = outline["chapters"][idx-1]
                 self.logger.info("Writing chapter %d/%d: %s", idx, chapter_count, ch_meta["chapter_title"])
-                body = self._generate_chapter_body(
-                    dossier=dossier,
-                    outline_title=str(outline["title"]),
-                    chapter_num=idx,
-                    total_chapters=chapter_count,
-                    chapter_meta=ch_meta,
-                    previous_summary=prev_recap,
-                )
-                narration_text = " ".join(str(body["narration"]).split())
-                bullets = [str(b).strip()[:90] for b in body.get("on_screen_bullets", []) if str(b).strip()][:3]
-                if not bullets:
-                    bullets = [ch_meta["chapter_title"]]
-                chapters_out.append(
-                    {
-                        "chapter_number": idx,
-                        "chapter_title": str(ch_meta["chapter_title"]).strip(),
-                        "region_label": str(body.get("region_label") or dossier.region_hint).strip().upper()[:28],
-                        "narration": narration_text,
-                        "on_screen_bullets": bullets,
-                    }
-                )
-                prev_recap = narration_text[:220]
+                try:
+                    chapter = self._retry_segment(f"chapter {idx}/{chapter_count}",
+                                                  lambda n: self._chapter(dossier, outline, chapters_out, n))
+                except SafetyPolicyError:
+                    # A repeatedly rejected topic must not occupy every future slot.
+                    # Give partially written scripts one more cycle at this chapter.
+                    if not chapters_out or draft.get("blocked_chapter") == idx:
+                        self.db.deferred_documentaries(draft)
+                        self.logger.warning("Deferred documentary for 24 hours after chapter %d failed review", idx)
+                    else:
+                        draft["blocked_chapter"] = idx
+                        self._save_draft(draft)
+                    raise
+                chapters_out.append(chapter)
+                self._save_draft(draft)
         finally:
             self._release_ollama()
 
@@ -218,12 +321,11 @@ Return JSON strictly matching the schema."""
         }
         try:
             validate_package_safety(package, source_facts=dossier.summary_facts)
-        except SafetyPolicyError as exc:
-            self.logger.warning("Long-form package blocked by safety filter (%s); retrying with history dossier.", exc)
-            if prefer_category != "history":
-                return self.generate_longform_package(run_id, prefer_category="history")
+        except SafetyPolicyError:
+            self.db.deferred_documentaries(draft)
             raise
         self.db.reserve_episode(run_id, package)
+        self._save_draft(None)
         self.logger.info(
             "Reserved long-form documentary '%s' (%d chapters, %d words)",
             package["title"],

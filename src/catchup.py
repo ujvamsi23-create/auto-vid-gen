@@ -21,7 +21,7 @@ def acquire_pipeline_lock(lock_path: Path, logger: logging.Logger | None = None,
     """Serialize pipeline runs across startup catch-up and scheduled tasks via an OS file lock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
-    deadline = time.monotonic() + max(1, wait_sec)
+    deadline = time.monotonic() + max(0, wait_sec)
     locked = False
     try:
         while True:
@@ -43,7 +43,7 @@ def acquire_pipeline_lock(lock_path: Path, logger: logging.Logger | None = None,
                     raise TimeoutError(f"Timed out waiting for pipeline lock: {lock_path}")
                 if logger:
                     logger.info("Another pipeline run is active; waiting for lock...")
-                time.sleep(10)
+                time.sleep(min(10, max(0, deadline - time.monotonic())))
         yield
     finally:
         if locked:

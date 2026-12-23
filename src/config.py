@@ -48,6 +48,8 @@ class Settings:
     scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
     cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)
     cleanup_video_after_upload: bool = _parse_bool(os.getenv("CLEANUP_VIDEO_AFTER_UPLOAD"), True)
+    clip_farm_enabled: bool = _parse_bool(os.getenv("ENABLE_CLIP_FARM"), True)
+    local_image_ai_enabled: bool = _parse_bool(os.getenv("ENABLE_LOCAL_IMAGE_AI"), True)
     rss_feed_urls: str = os.getenv("RSS_FEED_URLS", "")
     news_feed_urls: str = os.getenv(
         "NEWS_FEED_URLS",
@@ -60,8 +62,8 @@ class Settings:
 
     # Ollama (Local LLM)
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
-    ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "360"))
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+    ollama_timeout_sec: int = int(os.getenv("OLLAMA_TIMEOUT_SEC", "480"))
 
     # Audio & Subtitles
     tts_engine: str = os.getenv("TTS_ENGINE", "edge").strip().lower()
