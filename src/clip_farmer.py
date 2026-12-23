@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -32,6 +33,12 @@ CLIP_THEMES: tuple[tuple[str, str, str], ...] = (
     ("extreme weather physics", "hurricane storm formation earth satellite", "vivid breakdown"),
     ("microscopic engineering", "rocket engine test solar storm telescope", "fast curiosity hook"),
     ("everyday AI & tech satire", "retro computer laboratory robotics", "witty comedy dialogue"),
+    ("solar observatory mysteries", "solar flare corona nasa observatory", "dramatic space breakdown"),
+    ("iceberg & glacier dynamics", "arctic glacier calving ocean satellite", "cinematic wonder"),
+    ("martian rover engineering", "mars rover terrain crater nasa", "curiosity storytelling"),
+    ("magnetic aurora physics", "aurora borealis earth atmosphere space", "visual science hook"),
+    ("mechanical computing pioneers", "vintage mechanical calculator laboratory", "quirky history satire"),
+    ("deep space telescopes", "nebula galaxy telescope mirror nasa", "fast wonder hook"),
 )
 
 COMEDY_VOICES: dict[str, tuple[str, str]] = {
@@ -228,65 +235,67 @@ class ClipFarmGenerator:
         is_long = video_format == "clip_long"
         with self.db._connect() as conn:
             ep_idx = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
-        theme_label, clip_query, tone = CLIP_THEMES[ep_idx % len(CLIP_THEMES)]
-        use_comedy_skit = (not is_long) and (ep_idx % 2 == 1 or "comedy" in tone)
-        avoid = "\n".join(f"- {t}" for t in self.db.get_recent_topics(limit=35)) or "- None yet"
+        recent_topics = list(self.db.get_recent_topics(limit=35))
 
-        if use_comedy_skit:
-            schema = {
-                "type": "object",
-                "required": ["topic", "title", "description", "hashtags", "clip_query", "dialogue"],
-                "properties": {
-                    "topic": {"type": "string"},
-                    "title": {"type": "string"},
-                    "description": {"type": "string"},
-                    "hashtags": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
-                    "clip_query": {"type": "string"},
-                    "dialogue": {
-                        "type": "array",
-                        "minItems": 6,
-                        "maxItems": 8,
-                        "items": {
-                            "type": "object",
-                            "required": ["speaker", "line"],
-                            "properties": {
-                                "speaker": {"type": "string", "enum": ["ROHAN", "MISHRA", "NOVA"]},
-                                "line": {"type": "string"},
+        for attempt in range(4):
+            theme_label, clip_query, tone = CLIP_THEMES[(ep_idx + attempt) % len(CLIP_THEMES)]
+            use_comedy_skit = (not is_long) and ((ep_idx + attempt) % 2 == 1 or "comedy" in tone)
+            avoid = "\n".join(f"- {t}" for t in recent_topics[:35]) or "- None yet"
+
+            if use_comedy_skit:
+                schema = {
+                    "type": "object",
+                    "required": ["topic", "title", "description", "hashtags", "clip_query", "dialogue"],
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "title": {"type": "string"},
+                        "description": {"type": "string"},
+                        "hashtags": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
+                        "clip_query": {"type": "string"},
+                        "dialogue": {
+                            "type": "array",
+                            "minItems": 6,
+                            "maxItems": 8,
+                            "items": {
+                                "type": "object",
+                                "required": ["speaker", "line"],
+                                "properties": {
+                                    "speaker": {"type": "string", "enum": ["ROHAN", "MISHRA", "NOVA"]},
+                                    "line": {"type": "string"},
+                                },
                             },
                         },
                     },
-                },
-            }
-            prompt = f"""Write a punchy, hilarious 45-second multi-character comedy skit inspired by fast conversational Indian/global relatable humor (original cast: ROHAN overconfident dreamer, MISHRA deadpan uncle, NOVA overly literal AI).
+                }
+                prompt = f"""Write a punchy, hilarious 45-second multi-character comedy skit inspired by fast conversational Indian/global relatable humor (original cast: ROHAN overconfident dreamer, MISHRA deadpan uncle, NOVA overly literal AI).
 Theme: {theme_label}
 Visual backdrop search words: {clip_query}
 Strict safety: Zero profanity, zero real politicians/celebrities, 100% original relatable comedy so there is zero copyright risk.
-Do NOT repeat these topics:
+Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
-        else:
-            word_range = "360 to 460 words" if is_long else "95 to 135 words"
-            schema = {
-                "type": "object",
-                "required": ["topic", "title", "description", "hashtags", "clip_query", "narration"],
-                "properties": {
-                    "topic": {"type": "string"},
-                    "title": {"type": "string"},
-                    "description": {"type": "string"},
-                    "hashtags": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
-                    "clip_query": {"type": "string"},
-                    "narration": {"type": "string"},
-                },
-            }
-            prompt = f"""Write a high-retention commentary script for a public-domain video clip compilation ({'16:9 long-form' if is_long else '9:16 short'}).
+            else:
+                word_range = "320 to 420 words" if is_long else "95 to 135 words"
+                schema = {
+                    "type": "object",
+                    "required": ["topic", "title", "description", "hashtags", "clip_query", "narration"],
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "title": {"type": "string"},
+                        "description": {"type": "string"},
+                        "hashtags": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
+                        "clip_query": {"type": "string"},
+                        "narration": {"type": "string"},
+                    },
+                }
+                prompt = f"""Write a high-retention commentary script for a public-domain video clip compilation ({'16:9 long-form' if is_long else '9:16 short'}).
 Theme: {theme_label} | Tone: {tone}
 Visual clip query: {clip_query}
 Word count: {word_range}. Natural conversational spoken rhythm, rapid curiosity hooks, zero textbook stiffness, zero controversy.
-Do NOT repeat these topics:
+Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
 
-        for attempt in range(3):
             payload = {
                 "model": self.settings.ollama_model,
                 "system": "You write viral, claim-free original comedy skits and commentary voiceovers. Output strictly valid JSON.",
@@ -294,10 +303,14 @@ Return JSON strictly matching schema."""
                 "stream": False,
                 "format": schema,
                 "keep_alive": 0,
-                "options": {"temperature": 0.65, "num_ctx": 3072, "num_predict": 950 if is_long else 550},
+                "options": {"temperature": 0.68, "num_ctx": 3072, "num_predict": 1200 if is_long else 600},
             }
             data = generate_ollama(self.settings, payload, self.logger, f"Generating {video_format} script")
-            pkg = _extract_json_object(data["response"])
+            try:
+                pkg = _extract_json_object(data["response"])
+            except (ValueError, json.JSONDecodeError) as exc:
+                self.logger.warning("Clip-farm JSON parse failed on attempt %d (%s); rotating theme...", attempt + 1, exc)
+                continue
             if use_comedy_skit:
                 dlg = pkg.get("dialogue") or []
                 narration = " ".join(str(x.get("line", "")).strip() for x in dlg if isinstance(x, dict))
@@ -311,13 +324,17 @@ Return JSON strictly matching schema."""
             tags = [f"#{re.sub(r'[^A-Za-z0-9_]', '', str(t).lstrip('#'))[:40]}" for t in pkg.get("hashtags", [])]
             pkg["hashtags"] = [t for t in tags if len(t) > 1][:5] or ["#shorts", "#storytelling"]
 
-            if not pkg.get("topic") or not pkg.get("narration") or self.db.is_duplicate_topic(str(pkg["topic"])):
+            topic = str(pkg.get("topic") or "").strip()
+            if not topic or not pkg.get("narration") or self.db.is_duplicate_topic(topic):
                 self.logger.warning("Clip-farm topic skipped or duplicated on attempt %d", attempt + 1)
+                if topic:
+                    recent_topics.insert(0, topic)
                 continue
             try:
                 validate_package_safety(pkg)
             except SafetyPolicyError as exc:
                 self.logger.warning("Clip-farm script rejected (%s), retrying...", exc)
+                recent_topics.insert(0, topic)
                 continue
 
             self.db.reserve_episode(run_id, pkg)
