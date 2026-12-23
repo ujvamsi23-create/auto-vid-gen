@@ -23,6 +23,11 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.render_guardrails import (
+    audit_rendered_video,
+    ensure_tasteful_subscribe_cta,
+    validate_pre_render_package,
+)
 from src.studio_gl import (
     CAMERA_MOTIONS,
     SCENE_ARCHETYPES,
@@ -339,6 +344,10 @@ def render(story, output):
     full_narration = str(story.get("narration", "")).strip()
     if not full_narration:
         raise ValueError("Missing narration")
+    if not is_worked:
+        ensure_tasteful_subscribe_cta(story, is_long=False)
+        validate_pre_render_package(story, 1080, 1920)
+        full_narration = str(story.get("narration", "")).strip()
 
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -372,21 +381,24 @@ def render(story, output):
                 max_clips=4,
             )
             if clips:
-                assemble_kinetic_clip_video(
-                    clips=clips,
-                    voice_wav=voice_wav,
-                    bgm_wav=bgm_wav,
-                    timed_beats=timed_beats,
-                    total_dur=total_dur,
-                    output=output,
-                    ffmpeg=ffmpeg,
-                    root=root,
-                    is_long=False,
-                )
-                credits = "\n".join(c.credit for c in clips)
-                if credits and isinstance(story, dict) and "Claim-free video sources:" not in str(story.get("description", "")):
-                    story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
-                return output
+                try:
+                    assemble_kinetic_clip_video(
+                        clips=clips,
+                        voice_wav=voice_wav,
+                        bgm_wav=bgm_wav,
+                        timed_beats=timed_beats,
+                        total_dur=total_dur,
+                        output=output,
+                        ffmpeg=ffmpeg,
+                        root=root,
+                        is_long=False,
+                    )
+                    credits = "\n".join(c.credit for c in clips)
+                    if credits and isinstance(story, dict) and "Claim-free video sources:" not in str(story.get("description", "")):
+                        story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
+                    return output
+                except Exception:
+                    pass
 
         # Prefer OpenGL 3D PBR raymarched visuals when enabled for regular Shorts
         total_frames = max(1, sum(b.frame_count for b in timed_beats))
@@ -582,6 +594,7 @@ def render(story, output):
                                 frame_idx=frame,
                                 fps=FPS,
                                 accent_hex=accent,
+                                show_subscribe_cta=(frame >= max(int(FPS * 2.8), total_frames - int(FPS * 3.5))),
                             )
                             image = Image.alpha_composite(bg_frame.convert("RGBA"), ov).convert("RGB")
                         frame += 1
@@ -591,6 +604,7 @@ def render(story, output):
             if proc.wait():
                 raise RuntimeError("FFmpeg failed")
         (root / "preview.mp4").replace(output)
+    audit_rendered_video(output, 1080, 1920, ffmpeg, min_duration_sec=1.5)
     return output
 
 

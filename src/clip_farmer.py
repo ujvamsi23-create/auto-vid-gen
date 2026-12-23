@@ -22,8 +22,17 @@ from src.db import HistoryDB
 from src.media_utils import USER_AGENT, TimedBeat, synthesize_continuous_speech
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
 from src.ollama_client import generate as generate_ollama
+from src.render_guardrails import (
+    audit_rendered_video,
+    compute_framing_plan,
+    ensure_tasteful_subscribe_cta,
+    probe_media_dimensions,
+    score_clip_alignment,
+    validate_pre_render_package,
+)
 from src.safety_filter import SafetyPolicyError, validate_package_safety
 from src.script_gen import _extract_json_object
+from src.studio_gl import build_subscribe_overlay_png
 
 
 CLIP_THEMES: tuple[tuple[str, str, str], ...] = (
@@ -55,10 +64,16 @@ class ClaimFreeClip:
     path: Path
     title: str
     credit: str
+    alignment: float = 1.0
 
 
-def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> list[ClaimFreeClip]:
-    """Download only verified Public Domain / CC0 / CC-BY moving video clips (no claims possible)."""
+def fetch_claim_free_clips(
+    query: str,
+    out_dir: Path,
+    max_clips: int = 5,
+    min_alignment: float = 0.20,
+) -> list[ClaimFreeClip]:
+    """Download only verified Public Domain / CC0 / CC-BY moving clips aligned to the script topic."""
     out_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": USER_AGENT}
     clips: list[ClaimFreeClip] = []
@@ -66,14 +81,11 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
 
     words = [w for w in re.findall(r"[A-Za-z0-9]+", str(query or "")) if len(w) > 2]
     search_queries: list[str] = []
-    for candidate in (
-        " ".join(words[:5]),
-        " ".join(words[:2]),
-        words[0] if words else "",
-        "earth space rocket ocean",
-    ):
+    for candidate in (" ".join(words[:5]), " ".join(words[:2]), words[0] if words else ""):
         if candidate and candidate not in search_queries:
             search_queries.append(candidate)
+    if not search_queries:
+        return clips
 
     # 1. NASA Image & Video Library (100% US Government Public Domain)
     for q in search_queries:
@@ -93,7 +105,8 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
                 manifest_url = str(item.get("href", ""))
                 meta = (item.get("data") or [{}])[0]
                 title = str(meta.get("title") or "NASA Public Domain Clip")[:80]
-                if not manifest_url.endswith(".json"):
+                align = score_clip_alignment(query, title)
+                if align < min_alignment or not manifest_url.endswith(".json"):
                     continue
                 assets = requests.get(manifest_url, headers=headers, timeout=6).json()
                 mp4_url = next(
@@ -115,7 +128,7 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
                                 break
                             f.write(chunk)
                 if 50_000 < total_bytes <= 25_000_000:
-                    clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) — Public domain"))
+                    clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) — Public domain", alignment=align))
                 else:
                     target.unlink(missing_ok=True)
         except Exception:
@@ -145,6 +158,10 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
             for page in r.json().get("query", {}).get("pages", {}).values():
                 if len(clips) >= max_clips:
                     break
+                title = str(page.get("title", "Wikimedia Video"))[:80]
+                align = score_clip_alignment(query, title)
+                if align < min_alignment:
+                    continue
                 info = (page.get("imageinfo") or [{}])[0]
                 ext = info.get("extmetadata", {})
                 lic = str(ext.get("LicenseShortName", {}).get("value", ""))
@@ -159,17 +176,80 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
                 vr.raise_for_status()
                 target = out_dir / f"commons_clip_{len(clips):02d}{Path(url).suffix.lower()}"
                 target.write_bytes(vr.content)
-                title = str(page.get("title", "Wikimedia Video"))[:80]
                 clips.append(
                     ClaimFreeClip(
                         path=target,
                         title=title,
                         credit=f"{title} — https://commons.wikimedia.org/wiki/{quote(title.replace(' ', '_'))} ({lic})",
+                        alignment=align,
                     )
                 )
         except Exception:
             continue
 
+    # 3. Internet Archive Creative Commons & Public Domain Creator Archive (CC0 / CC-BY / PD only)
+    if len(clips) < max_clips:
+        try:
+            q_terms = " AND ".join(words[:3]) if words else query
+            r = requests.get(
+                "https://archive.org/advancedsearch.php",
+                params={
+                    "q": f"({q_terms}) AND mediatype:movies AND (licenseurl:*creativecommons.org/licenses/by/* OR licenseurl:*publicdomain*)",
+                    "fl[]": ["identifier", "title", "creator", "licenseurl"],
+                    "rows": 8,
+                    "output": "json",
+                },
+                headers=headers,
+                timeout=7,
+            )
+            r.raise_for_status()
+            for doc in r.json().get("response", {}).get("docs", []):
+                if len(clips) >= max_clips:
+                    break
+                ident = str(doc.get("identifier", "")).strip()
+                title = str(doc.get("title", ident))[:80]
+                lic_url = str(doc.get("licenseurl", ""))
+                creator = str(doc.get("creator", "Internet Archive Creator"))[:50]
+                if not ident or ("/by/" not in lic_url and "publicdomain" not in lic_url):
+                    continue
+                # Never allow non-derivative / non-commercial ambiguous restriction mixes if ND/SA unclear, prefer CC0 / CC-BY / PD
+                if "by-nd" in lic_url.lower() or "by-nc" in lic_url.lower():
+                    continue
+                align = score_clip_alignment(query, title)
+                if align < min_alignment:
+                    continue
+                meta = requests.get(f"https://archive.org/metadata/{ident}/files", headers=headers, timeout=6).json()
+                mp4_file = next(
+                    (
+                        f for f in meta.get("result", [])
+                        if isinstance(f, dict)
+                        and str(f.get("name", "")).lower().endswith(".mp4")
+                        and 80_000 <= int(f.get("size", 0) or 0) <= 22_000_000
+                    ),
+                    None,
+                )
+                if not mp4_file:
+                    continue
+                mp4_url = f"https://archive.org/download/{ident}/{quote(str(mp4_file['name']))}"
+                if mp4_url in seen_urls:
+                    continue
+                seen_urls.add(mp4_url)
+                vr = requests.get(mp4_url, headers=headers, timeout=20)
+                vr.raise_for_status()
+                target = out_dir / f"ia_clip_{len(clips):02d}.mp4"
+                target.write_bytes(vr.content)
+                clips.append(
+                    ClaimFreeClip(
+                        path=target,
+                        title=title,
+                        credit=f"{title} by {creator} — https://archive.org/details/{ident} ({lic_url})",
+                        alignment=align,
+                    )
+                )
+        except Exception:
+            pass
+
+    clips.sort(key=lambda c: c.alignment, reverse=True)
     return clips
 
 
@@ -285,7 +365,8 @@ class ClipFarmGenerator:
                 }
                 prompt = f"""Write a punchy, hilarious 45-second multi-character comedy skit inspired by fast conversational Indian/global relatable humor (original cast: ROHAN overconfident dreamer, MISHRA deadpan uncle, NOVA overly literal AI).
 Theme: {theme_label}
-Visual backdrop search words: {clip_query}
+Visual backdrop search words (keep clip_query strictly aligned to what appears in the skit): {clip_query}
+Retention & Growth: Open immediately on a relatable punchline/contradiction, build rapid comedic escalation, and end with NOVA or ROHAN dropping one witty, tasteful Like & Subscribe line.
 Strict safety: Zero profanity, zero real politicians/celebrities, 100% original relatable comedy so there is zero copyright risk.
 Do NOT repeat or loosely copy any of these topics:
 {avoid}
@@ -306,8 +387,8 @@ Return JSON strictly matching schema."""
                 }
                 prompt = f"""Write a high-retention commentary script for a public-domain video clip compilation ({'16:9 long-form' if is_long else '9:16 short'}).
 Theme: {theme_label} | Tone: {tone}
-Visual clip query: {clip_query}
-Word count: {word_range}. Natural conversational spoken rhythm, rapid curiosity hooks, zero textbook stiffness, zero controversy.
+Visual clip query (keep clip_query literal and aligned to actual public-domain footage): {clip_query}
+Word count: {word_range}. Open in sentence 1 with an irresistible visual mystery hook, build curiosity mid-video, and finish with one calm, tasteful Like & Subscribe line. Zero textbook stiffness, zero controversy.
 Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
@@ -375,16 +456,30 @@ def assemble_kinetic_clip_video(
     root: Path,
     is_long: bool = False,
 ) -> Path:
-    """Cut rapid 3.5s muted public-domain clips cleanly with continuous speech, BGM, and captions."""
+    """Cut aspect-guarded public-domain clips cleanly with speech, stereo BGM, captions, and Subscribe badge."""
     w, h = (1920, 1080) if is_long else (1080, 1920)
     srt_path = _write_srt(timed_beats, root / "subs.srt")
+
+    # Pre-render aspect framing guard: validate clip resolution & choose ambient_fit when AR diverges
+    valid_plans: list[tuple[ClaimFreeClip, str]] = []
+    for clip in clips:
+        src_w, src_h = probe_media_dimensions(clip.path, ffmpeg)
+        if src_w <= 0 or src_h <= 0:
+            continue
+        try:
+            plan = compute_framing_plan(src_w, src_h, w, h)
+            valid_plans.append((clip, plan.ffmpeg_vf))
+        except ValueError:
+            continue
+    if not valid_plans:
+        raise RuntimeError("No clips passed aspect/resolution framing guardrail")
 
     seg_len = 3.5
     num_segs = max(1, int((total_dur + seg_len - 0.1) // seg_len))
     seg_files: list[Path] = []
     for idx in range(num_segs):
-        src = clips[idx % len(clips)]
-        ss_offset = (idx // len(clips)) * 2.5
+        src, vf_filter = valid_plans[idx % len(valid_plans)]
+        ss_offset = (idx // len(valid_plans)) * 2.5
         seg_out = root / f"seg_{idx:03d}.mp4"
         subprocess.run(
             [
@@ -392,7 +487,7 @@ def assemble_kinetic_clip_video(
                 "-stream_loop", "-1", "-ss", f"{ss_offset:.1f}", "-t", f"{seg_len:.2f}",
                 "-i", str(src.path),
                 "-an",
-                "-vf", f"fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1",
+                "-vf", vf_filter,
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
                 str(seg_out),
             ],
@@ -403,6 +498,8 @@ def assemble_kinetic_clip_video(
     concat_list = root / "concat.txt"
     concat_list.write_text("\n".join(f"file '{p.name}'" for p in seg_files), encoding="utf-8")
 
+    badge_png = build_subscribe_overlay_png(w, h, "#38bdf8", root / "subscribe_badge.png")
+    cta_start = max(0.0, total_dur - 3.6)
     audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
     sub_style = "FontName=Segoe UI,Bold=1,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=72"
     subprocess.run(
@@ -411,7 +508,10 @@ def assemble_kinetic_clip_video(
             "-f", "concat", "-safe", "0", "-i", str(concat_list),
             "-i", str(voice_wav),
             "-i", str(bgm_wav),
-            "-filter_complex", f"[0:v]subtitles={srt_path.name}:force_style='{sub_style}'[vout];{audio_filter}",
+            "-loop", "1", "-i", str(badge_png),
+            "-filter_complex",
+            f"[0:v]subtitles={srt_path.name}:force_style='{sub_style}'[vsub];"
+            f"[vsub][3:v]overlay=0:0:shortest=1:enable='gte(t,{cta_start:.2f})'[vout];{audio_filter}",
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
@@ -421,19 +521,28 @@ def assemble_kinetic_clip_video(
         cwd=root,
         check=True,
     )
+    audit_rendered_video(output, w, h, ffmpeg, min_duration_sec=min(3.0, total_dur * 0.7))
     return output
 
 
 def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Settings) -> Path:
-    """Assemble rapid claim-free NASA/Wikimedia video cuts with continuous commentary & karaoke captions."""
+    """Assemble rapid claim-free NASA/Wikimedia/IA video cuts with continuous commentary & karaoke captions."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     is_long = package.get("format") == "16:9"
+    w, h = (1920, 1080) if is_long else (1080, 1920)
+    ensure_tasteful_subscribe_cta(package, is_long=is_long)
+    validate_pre_render_package(package, w, h)
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
-        clips = fetch_claim_free_clips(str(package.get("clip_query") or package.get("topic") or "space"), root / "clips", max_clips=6)
+        clips = fetch_claim_free_clips(
+            str(package.get("clip_query") or package.get("topic") or ""),
+            root / "clips",
+            max_clips=6,
+            min_alignment=0.20,
+        )
 
         if package.get("dialogue"):
             voice_wav, timed_beats, total_dur = _synthesize_skit_dialogue(package["dialogue"], root, ffmpeg, fps=30)
@@ -448,37 +557,39 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
                 words_per_beat=4,
             )
 
-        if not clips:
-            if is_long:
-                from src.longform_renderer import render_longform
-                fallback_pkg = {
-                    **package,
-                    "chapters": [{
-                        "chapter_number": 1,
-                        "chapter_title": str(package["title"]),
-                        "region_label": "COMMENTARY",
-                        "narration": str(package["narration"]),
-                        "on_screen_bullets": [str(package.get("topic", ""))[:80]],
-                    }],
-                }
-                return render_longform(fallback_pkg, output, settings)
-            from src.preview import render
-            return render(package, output)
-
         bgm_wav = prepare_background_music(max(total_dur + 1.0, 2.0), str(package.get("genre", "comedy")), root, ffmpeg, settings.base_dir)
-        assemble_kinetic_clip_video(
-            clips=clips,
-            voice_wav=voice_wav,
-            bgm_wav=bgm_wav,
-            timed_beats=timed_beats,
-            total_dur=total_dur,
-            output=output,
-            ffmpeg=ffmpeg,
-            root=root,
-            is_long=is_long,
-        )
+        if clips:
+            try:
+                assemble_kinetic_clip_video(
+                    clips=clips,
+                    voice_wav=voice_wav,
+                    bgm_wav=bgm_wav,
+                    timed_beats=timed_beats,
+                    total_dur=total_dur,
+                    output=output,
+                    ffmpeg=ffmpeg,
+                    root=root,
+                    is_long=is_long,
+                )
+                credits = "\n".join(c.credit for c in clips)
+                if credits:
+                    package["description"] = f"{package.get('description', '').strip()}\n\nClaim-free video sources:\n{credits}"
+                return output
+            except Exception as exc:
+                logging.getLogger("auto_vid_gen").warning("Clip-farm assembly skipped by guardrail (%s); falling back cleanly", exc)
 
-        credits = "\n".join(c.credit for c in clips)
-        if credits:
-            package["description"] = f"{package.get('description', '').strip()}\n\nClaim-free video sources:\n{credits}"
-    return output
+        if is_long:
+            from src.longform_renderer import render_longform
+            fallback_pkg = {
+                **package,
+                "chapters": [{
+                    "chapter_number": 1,
+                    "chapter_title": str(package["title"]),
+                    "region_label": "COMMENTARY",
+                    "narration": str(package["narration"]),
+                    "on_screen_bullets": [str(package.get("topic", ""))[:80]],
+                }],
+            }
+            return render_longform(fallback_pkg, output, settings)
+        from src.preview import render
+        return render(package, output)

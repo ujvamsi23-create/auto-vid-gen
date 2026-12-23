@@ -368,6 +368,11 @@ class ScriptGenerator:
         if compact:
             return f"""Genre: {active_niche} ({self.settings.language}){style_note}
 Duration: {seconds}s (~{max(65, int(1.5*seconds))}-{int(2.2*seconds)} spoken words, 5-7 punchy sentences).
+Retention structure:
+1. Open in the very first sentence with a striking paradox, visual contrast, or high-stakes mystery (never a slow intro).
+2. Escalate with a sharp unexpected twist in the middle sentences so viewers watch through to the payoff.
+3. Close smoothly with one tasteful Like & Subscribe nudge tied to tomorrow's discovery (never shouty or repetitive).
+Title: high-CTR curiosity gap under 55 characters.
 Choose your own visual_scene (orbital_cosmos, kinetic_monolith, ocean_horizon, neural_lattice, terrain_grid) and camera_motion (slow_orbit, dolly_push, flyover) that best fits your story.
 {seeds_block}
 Do NOT repeat any of these covered topics:
@@ -377,7 +382,7 @@ Return strict JSON:
 {{
   "topic": "concise unique topic premise",
   "title": "high-CTR curiosity title under 55 characters",
-  "description": "engaging 2-sentence summary",
+  "description": "engaging 2-sentence SEO summary",
   "hashtags": ["#shorts", "#storytelling"],
   "visual_scene": "orbital_cosmos",
   "camera_motion": "slow_orbit",

@@ -18,6 +18,7 @@ import requests
 
 from src.config import Settings, get_settings
 from src.db import HistoryDB
+from src.render_guardrails import has_subscribe_cta
 from src.studio_gl import CAMERA_MOTIONS, SCENE_ARCHETYPES
 
 
@@ -113,6 +114,10 @@ def score_episode(pkg: dict[str, Any]) -> dict[str, Any]:
         score += 2.0
     if str(pkg.get("camera_motion") or "") in CAMERA_MOTIONS:
         score += 2.0
+    if has_subscribe_cta(narration):
+        score += 4.0
+    if any(cue in narration.lower() for cue in ("but ", "yet ", "however", "turns out", "until ", "instead")):
+        score += 4.0
 
     fact = " ".join(topic.split())
     if len(fact) > 135:

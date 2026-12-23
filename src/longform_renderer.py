@@ -30,6 +30,11 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.render_guardrails import (
+    audit_rendered_video,
+    ensure_tasteful_subscribe_cta,
+    validate_pre_render_package,
+)
 from src.studio_gl import (
     CAMERA_MOTIONS,
     SCENE_ARCHETYPES,
@@ -280,6 +285,9 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
     chapters = package.get("chapters") or []
     if not chapters:
         raise ValueError("Long-form package has no chapters.")
+    ensure_tasteful_subscribe_cta(package, is_long=True)
+    validate_pre_render_package(package, WIDTH, HEIGHT)
+    chapters = package.get("chapters") or []
 
     cinematic = os.getenv("LONGFORM_CINEMA", "1") != "0"
     voice = settings.longform_voice or "en-GB-RyanNeural"
@@ -466,6 +474,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                             fps=FPS,
                             accent_hex=accent,
                             chapter_label=ch_label,
+                            show_subscribe_cta=(frame >= max(int(FPS * 3.0), total_frames - int(FPS * 6.0))),
                         )
                         image = Image.alpha_composite(bg_frame.convert("RGBA"), ov).convert("RGB")
                     else:
@@ -539,4 +548,5 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 for attempt in range(2):
                     (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
         _encode_video(cmd, root, frames, total_frames).replace(output)
+    audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=2.0)
     return output

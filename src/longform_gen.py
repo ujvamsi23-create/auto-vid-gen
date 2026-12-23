@@ -223,6 +223,7 @@ Verified Source Facts ({dossier.source_name}, {dossier.published_at}):
 
 Requirements:
 - Write 115 to 150 words of smooth, authoritative spoken narration (short clear sentences, zero stage directions, zero invented numbers).
+- Open with immediate narrative momentum and close with an intriguing bridge or payoff ({'include one calm, tasteful Like & Subscribe invitation for future deep dives at the very end' if chapter_num == total_chapters else 'leave an open curiosity bridge into the next chapter'}).
 - Provide 2 to 3 concise on-screen fact bullets (under 10 words each) directly grounded in the facts above.
 - Provide a short 1-3 word uppercase region/context label (e.g., "{dossier.region_hint}" or "HISTORICAL CONTEXT").
 Return JSON strictly matching the schema."""

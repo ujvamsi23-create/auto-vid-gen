@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 import numpy as np
+
+from src.render_guardrails import compute_framing_plan, score_clip_alignment
 
 
 USER_AGENT = "ParallaxPulseMediaBot/1.0 (+https://github.com/ujvamsi23-create/auto-vid-gen)"
@@ -222,6 +224,18 @@ def synthesize_continuous_speech(
     return wav_path, timed_beats, total_duration
 
 
+def fit_visual_with_ambient_blur(rgb: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Prevent excessive zoom-crop distortion by preserving wide/tall subjects inside frosted blur."""
+    plan = compute_framing_plan(rgb.width, rgb.height, target_w, target_h)
+    if plan.mode == "cover":
+        return ImageOps.fit(rgb, (target_w, target_h), method=Image.Resampling.BILINEAR)
+    bg = ImageOps.fit(rgb, (target_w, target_h), method=Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(28))
+    bg = ImageEnhance.Brightness(bg).enhance(0.56)
+    fg = ImageOps.contain(rgb, (int(target_w * 0.96), int(target_h * 0.90)), method=Image.Resampling.BILINEAR)
+    bg.paste(fg, ((target_w - fg.width) // 2, (target_h - fg.height) // 2))
+    return bg
+
+
 def fetch_public_visuals(
     queries: list[str],
     out_dir: Path,
@@ -229,7 +243,7 @@ def fetch_public_visuals(
     target_height: int,
     max_images: int = 8,
 ) -> list[Path]:
-    """Fetch public-domain/CC Wikimedia images via Wikipedia pageimages API and pre-scale for Ken Burns."""
+    """Fetch aligned public-domain/CC Wikimedia images and frame cleanly without cropping subjects."""
     out_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": USER_AGENT}
     seen_urls: set[str] = set()
@@ -250,7 +264,7 @@ def fetch_public_visuals(
                     "action": "query",
                     "generator": "search",
                     "gsrsearch": q,
-                    "gsrlimit": 6,
+                    "gsrlimit": 8,
                     "prop": "pageimages",
                     "piprop": "thumbnail",
                     "pithumbsize": 1600,
@@ -260,10 +274,14 @@ def fetch_public_visuals(
                 timeout=5,
             )
             resp.raise_for_status()
-            pages = resp.json().get("query", {}).get("pages", {})
-            for page in pages.values():
+            pages = list(resp.json().get("query", {}).get("pages", {}).values())
+            pages.sort(key=lambda pg: score_clip_alignment(q, str(pg.get("title", ""))), reverse=True)
+            for page in pages:
                 if len(saved) >= max_images:
                     break
+                page_title = str(page.get("title", ""))
+                if score_clip_alignment(q, page_title) < 0.15 and len(saved) >= 2:
+                    continue
                 thumb = page.get("thumbnail", {})
                 img_url = str(thumb.get("source", ""))
                 if not img_url or img_url in seen_urls or img_url.lower().endswith(".svg"):
@@ -278,7 +296,9 @@ def fetch_public_visuals(
                     raw_path.write_bytes(img_resp.content)
                     with Image.open(raw_path) as im:
                         rgb = im.convert("RGB")
-                        fitted = ImageOps.fit(rgb, (scale_w, scale_h), method=Image.Resampling.BILINEAR)
+                        if rgb.width < 320 or rgb.height < 240:
+                            continue
+                        fitted = fit_visual_with_ambient_blur(rgb, scale_w, scale_h)
                         clean_path = out_dir / f"stage_{len(saved):02d}.jpg"
                         fitted.save(clean_path, format="JPEG", quality=90)
                         saved.append(clean_path)

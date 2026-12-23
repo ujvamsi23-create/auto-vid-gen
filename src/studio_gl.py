@@ -98,6 +98,46 @@ def _wrap_clean(text: str, font_obj: ImageFont.FreeTypeFont, max_w: int) -> list
     return lines or [""]
 
 
+def draw_subscribe_badge(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    accent_hex: str,
+    alpha: int = 235,
+) -> None:
+    """Draw a minimal, non-intrusive Like & Subscribe pill clear of YouTube UI overlays."""
+    is_vertical = height > width
+    label = "Like & Subscribe  ·  Parallax Pulse"
+    bf = _font(24 if is_vertical else 22, bold=True)
+    text_w = int(bf.getlength(label))
+    pill_w = text_w + 68
+    pill_h = 48 if is_vertical else 44
+    cx = width // 2 if is_vertical else (width - pill_w // 2 - 56)
+    cy = int(height * 0.11) if is_vertical else int(height * 0.08)
+    x0 = cx - pill_w // 2
+    y0 = cy - pill_h // 2
+    acc = tuple(int(c * 255) for c in _hex_to_vec3(accent_hex))
+    draw.rounded_rectangle(
+        (x0, y0, x0 + pill_w, y0 + pill_h),
+        radius=pill_h // 2,
+        fill=(10, 16, 30, min(215, alpha)),
+        outline=acc + (min(220, alpha),),
+        width=2,
+    )
+    dot_r = 7
+    dx = x0 + 24
+    draw.ellipse((dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r), fill=(239, 68, 68, alpha))
+    draw.text((dx + 18, cy), label, font=bf, fill=(248, 250, 252, alpha), anchor="lm")
+
+
+def build_subscribe_overlay_png(width: int, height: int, accent_hex: str, out_path: Path) -> Path:
+    """Write a transparent full-frame PNG containing the closing Like & Subscribe pill."""
+    ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw_subscribe_badge(ImageDraw.Draw(ov), width, height, accent_hex)
+    ov.save(out_path, format="PNG")
+    return out_path
+
+
 def build_minimal_overlay(
     *,
     width: int,
@@ -109,6 +149,7 @@ def build_minimal_overlay(
     fps: int,
     accent_hex: str,
     chapter_label: str = "",
+    show_subscribe_cta: bool = False,
 ) -> Image.Image:
     """Create a transparent RGBA layer with tasteful minimal motion text (95% clear visuals)."""
     ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -138,6 +179,9 @@ def build_minimal_overlay(
     if chapter_label and frame_idx < int(fps * 2.2):
         cf = _font(22, bold=True)
         d.text((int(width * 0.06), int(height * 0.06)), chapter_label.upper(), font=cf, fill=(226, 232, 240, 210), anchor="lt")
+
+    if show_subscribe_cta and frame_idx >= hook_end:
+        draw_subscribe_badge(d, width, height, accent_hex)
 
     # Ultra-clean shadow-backed floating karaoke caption (max 1-2 short lines, zero bulky boxes)
     raw_words = beat.text.split()
@@ -258,6 +302,7 @@ def render_studio_frames(
                     frame_idx=frame_idx,
                     fps=fps,
                     accent_hex=accent_hex,
+                    show_subscribe_cta=(frame_idx >= max(int(fps * 2.8), total_frames - int(fps * 3.5))),
                 )
                 ov_tex = ctx.texture(ov_img.size, 4, ov_img.tobytes())
                 ov_tex.use(1)

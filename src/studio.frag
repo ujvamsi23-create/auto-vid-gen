@@ -150,8 +150,9 @@ void main() {
     vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
 
     // Smooth cinematic camera trajectory driven by LLM camera choreography
+    float isPortrait = step(u_resolution.x + 1.0, u_resolution.y);
     float camAngle = (u_motion == 0) ? (u_progress * 0.95 - 0.4) : (0.18 * sin(u_progress * PI));
-    float camDist = (u_motion == 1) ? mix(4.6, 3.35, u_progress) : 4.1;
+    float camDist = ((u_motion == 1) ? mix(4.6, 3.35, u_progress) : 4.1) * mix(1.0, 1.50, isPortrait);
     float camY = (u_motion == 2) ? mix(1.85, 0.75, u_progress) : (0.65 + 0.25 * sin(u_progress * PI));
 
     vec3 ro = vec3(sin(camAngle) * camDist, camY, -cos(camAngle) * camDist);
