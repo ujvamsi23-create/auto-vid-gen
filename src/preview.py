@@ -354,6 +354,32 @@ def render(story, output):
             base_dir=Path(__file__).resolve().parent.parent,
         )
 
+        # For regular Shorts (non-diagram), prefer real claim-free NASA/Wikimedia video clips when enabled!
+        if not is_worked and os.getenv("ENABLE_CLIP_FARM", "true").strip().lower() not in {"0", "false", "no", "off"}:
+            from src.clip_farmer import assemble_kinetic_clip_video, fetch_claim_free_clips
+
+            clips = fetch_claim_free_clips(
+                f"{story.get('topic', '')} {story.get('title', '')}",
+                root / "clips",
+                max_clips=4,
+            )
+            if clips:
+                assemble_kinetic_clip_video(
+                    clips=clips,
+                    voice_wav=voice_wav,
+                    bgm_wav=bgm_wav,
+                    timed_beats=timed_beats,
+                    total_dur=total_dur,
+                    output=output,
+                    ffmpeg=ffmpeg,
+                    root=root,
+                    is_long=False,
+                )
+                credits = "\n".join(c.credit for c in clips)
+                if credits and isinstance(story, dict) and "Claim-free video sources:" not in str(story.get("description", "")):
+                    story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
+                return output
+
         # Fetch full-bleed 1080x1920 Wikimedia visuals so the video fills the entire frame
         stage_images: list[Image.Image] = []
         if not is_worked:

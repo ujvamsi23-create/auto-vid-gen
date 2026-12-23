@@ -64,51 +64,67 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
     clips: list[ClaimFreeClip] = []
     seen_urls: set[str] = set()
 
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", str(query or "")) if len(w) > 2]
+    search_queries: list[str] = []
+    for candidate in (
+        " ".join(words[:5]),
+        " ".join(words[:2]),
+        words[0] if words else "",
+        "earth space rocket ocean",
+    ):
+        if candidate and candidate not in search_queries:
+            search_queries.append(candidate)
+
     # 1. NASA Image & Video Library (100% US Government Public Domain)
-    try:
-        r = requests.get(
-            "https://images-api.nasa.gov/search",
-            params={"q": " ".join(query.split()[:5]), "media_type": "video"},
-            headers=headers,
-            timeout=6,
-        )
-        r.raise_for_status()
-        for item in r.json().get("collection", {}).get("items", [])[:6]:
-            if len(clips) >= max_clips:
-                break
-            manifest_url = str(item.get("href", ""))
-            meta = (item.get("data") or [{}])[0]
-            title = str(meta.get("title") or "NASA Public Domain Clip")[:80]
-            if not manifest_url.endswith(".json"):
-                continue
-            assets = requests.get(manifest_url, headers=headers, timeout=6).json()
-            mp4_url = next(
-                (u for u in assets if isinstance(u, str) and u.lower().endswith("~medium.mp4")),
-                next((u for u in assets if isinstance(u, str) and u.lower().endswith(".mp4") and "~orig" not in u.lower()), ""),
+    for q in search_queries:
+        if len(clips) >= max_clips:
+            break
+        try:
+            r = requests.get(
+                "https://images-api.nasa.gov/search",
+                params={"q": q, "media_type": "video"},
+                headers=headers,
+                timeout=6,
             )
-            if not mp4_url or mp4_url in seen_urls:
-                continue
-            seen_urls.add(mp4_url)
-            vr = requests.get(mp4_url, headers=headers, timeout=20, stream=True)
-            vr.raise_for_status()
-            target = out_dir / f"nasa_clip_{len(clips):02d}.mp4"
-            total_bytes = 0
-            with target.open("wb") as f:
-                for chunk in vr.iter_content(chunk_size=131072):
-                    if chunk:
-                        total_bytes += len(chunk)
-                        if total_bytes > 25_000_000:
-                            break
-                        f.write(chunk)
-            if 50_000 < total_bytes <= 25_000_000:
-                clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) — Public domain"))
-            else:
-                target.unlink(missing_ok=True)
-    except Exception:
-        pass
+            r.raise_for_status()
+            for item in r.json().get("collection", {}).get("items", [])[:6]:
+                if len(clips) >= max_clips:
+                    break
+                manifest_url = str(item.get("href", ""))
+                meta = (item.get("data") or [{}])[0]
+                title = str(meta.get("title") or "NASA Public Domain Clip")[:80]
+                if not manifest_url.endswith(".json"):
+                    continue
+                assets = requests.get(manifest_url, headers=headers, timeout=6).json()
+                mp4_url = next(
+                    (u for u in assets if isinstance(u, str) and u.lower().endswith("~medium.mp4")),
+                    next((u for u in assets if isinstance(u, str) and u.lower().endswith(".mp4") and "~orig" not in u.lower()), ""),
+                )
+                if not mp4_url or mp4_url in seen_urls:
+                    continue
+                seen_urls.add(mp4_url)
+                vr = requests.get(mp4_url, headers=headers, timeout=20, stream=True)
+                vr.raise_for_status()
+                target = out_dir / f"nasa_clip_{len(clips):02d}.mp4"
+                total_bytes = 0
+                with target.open("wb") as f:
+                    for chunk in vr.iter_content(chunk_size=131072):
+                        if chunk:
+                            total_bytes += len(chunk)
+                            if total_bytes > 25_000_000:
+                                break
+                            f.write(chunk)
+                if 50_000 < total_bytes <= 25_000_000:
+                    clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) — Public domain"))
+                else:
+                    target.unlink(missing_ok=True)
+        except Exception:
+            continue
 
     # 2. Wikimedia Commons Video Search (strictly Public domain / CC0 / CC BY 2-4)
-    if len(clips) < max_clips:
+    for q in search_queries[:2]:
+        if len(clips) >= max_clips:
+            break
         try:
             r = requests.get(
                 "https://commons.wikimedia.org/w/api.php",
@@ -116,7 +132,7 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
                     "action": "query",
                     "generator": "search",
                     "gsrnamespace": 6,
-                    "gsrsearch": f"{query} filetype:video",
+                    "gsrsearch": f"{q} filetype:video",
                     "gsrlimit": 8,
                     "prop": "imageinfo",
                     "iiprop": "url|size|extmetadata",
@@ -152,7 +168,7 @@ def fetch_claim_free_clips(query: str, out_dir: Path, max_clips: int = 5) -> lis
                     )
                 )
         except Exception:
-            pass
+            continue
 
     return clips
 
@@ -322,7 +338,10 @@ Return JSON strictly matching schema."""
             pkg["genre"] = "comedy" if use_comedy_skit else "future-tech"
             pkg["is_clip_farm"] = True
             tags = [f"#{re.sub(r'[^A-Za-z0-9_]', '', str(t).lstrip('#'))[:40]}" for t in pkg.get("hashtags", [])]
-            pkg["hashtags"] = [t for t in tags if len(t) > 1][:5] or ["#shorts", "#storytelling"]
+            tags = [t for t in tags if len(t) > 1][:5]
+            if not is_long and "#shorts" not in [t.lower() for t in tags]:
+                tags = (["#shorts"] + tags)[:5]
+            pkg["hashtags"] = tags or (["#documentary"] if is_long else ["#shorts", "#storytelling"])
 
             topic = str(pkg.get("topic") or "").strip()
             if not topic or not pkg.get("narration") or self.db.is_duplicate_topic(topic):
@@ -344,11 +363,71 @@ Return JSON strictly matching schema."""
         raise RuntimeError(f"Failed to generate unique safe {video_format} package")
 
 
+def assemble_kinetic_clip_video(
+    *,
+    clips: list[ClaimFreeClip],
+    voice_wav: Path,
+    bgm_wav: Path,
+    timed_beats: list[TimedBeat],
+    total_dur: float,
+    output: Path,
+    ffmpeg: str,
+    root: Path,
+    is_long: bool = False,
+) -> Path:
+    """Cut rapid 3.5s muted public-domain clips cleanly with continuous speech, BGM, and captions."""
+    w, h = (1920, 1080) if is_long else (1080, 1920)
+    srt_path = _write_srt(timed_beats, root / "subs.srt")
+
+    seg_len = 3.5
+    num_segs = max(1, int((total_dur + seg_len - 0.1) // seg_len))
+    seg_files: list[Path] = []
+    for idx in range(num_segs):
+        src = clips[idx % len(clips)]
+        ss_offset = (idx // len(clips)) * 2.5
+        seg_out = root / f"seg_{idx:03d}.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-stream_loop", "-1", "-ss", f"{ss_offset:.1f}", "-t", f"{seg_len:.2f}",
+                "-i", str(src.path),
+                "-an",
+                "-vf", f"fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+                str(seg_out),
+            ],
+            check=True,
+        )
+        seg_files.append(seg_out)
+
+    concat_list = root / "concat.txt"
+    concat_list.write_text("\n".join(f"file '{p.name}'" for p in seg_files), encoding="utf-8")
+
+    audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
+    sub_style = "FontName=Segoe UI,Bold=1,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H78000000,BorderStyle=4,Outline=1,Alignment=2,MarginV=58"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-i", str(voice_wav),
+            "-i", str(bgm_wav),
+            "-filter_complex", f"[0:v]subtitles={srt_path.name}:force_style='{sub_style}'[vout];{audio_filter}",
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-t", f"{total_dur:.2f}", "-movflags", "+faststart",
+            str(output),
+        ],
+        cwd=root,
+        check=True,
+    )
+    return output
+
+
 def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Settings) -> Path:
     """Assemble rapid claim-free NASA/Wikimedia video cuts with continuous commentary & karaoke captions."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     is_long = package.get("format") == "16:9"
-    w, h = (1920, 1080) if is_long else (1080, 1920)
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -369,7 +448,6 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
                 words_per_beat=4,
             )
 
-        # Fallback cleanly to upgraded full-bleed renderer if no moving video clips returned online
         if not clips:
             if is_long:
                 from src.longform_renderer import render_longform
@@ -388,50 +466,16 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
             return render(package, output)
 
         bgm_wav = prepare_background_music(max(total_dur + 1.0, 2.0), str(package.get("genre", "comedy")), root, ffmpeg, settings.base_dir)
-        srt_path = _write_srt(timed_beats, root / "subs.srt")
-
-        # Normalize rapid 3.5s kinetic sub-clips cycling cleanly across all retrieved clips
-        seg_len = 3.5
-        num_segs = max(1, int((total_dur + seg_len - 0.1) // seg_len))
-        seg_files: list[Path] = []
-        for idx in range(num_segs):
-            src = clips[idx % len(clips)]
-            ss_offset = (idx // len(clips)) * 2.5
-            seg_out = root / f"seg_{idx:03d}.mp4"
-            subprocess.run(
-                [
-                    ffmpeg, "-y", "-loglevel", "error",
-                    "-stream_loop", "-1", "-ss", f"{ss_offset:.1f}", "-t", f"{seg_len:.2f}",
-                    "-i", str(src.path),
-                    "-an",
-                    "-vf", f"fps=30,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
-                    str(seg_out),
-                ],
-                check=True,
-            )
-            seg_files.append(seg_out)
-
-        concat_list = root / "concat.txt"
-        concat_list.write_text("\n".join(f"file '{p.name}'" for p in seg_files), encoding="utf-8")
-
-        audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
-        sub_style = "FontName=Segoe UI,Bold=1,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H78000000,BorderStyle=4,Outline=1,Alignment=2,MarginV=58"
-        subprocess.run(
-            [
-                ffmpeg, "-y", "-loglevel", "error",
-                "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                "-i", str(voice_wav),
-                "-i", str(bgm_wav),
-                "-filter_complex", f"[0:v]subtitles={srt_path.name}:force_style='{sub_style}'[vout];{audio_filter}",
-                "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-                "-t", f"{total_dur:.2f}", "-movflags", "+faststart",
-                str(output),
-            ],
-            cwd=root,
-            check=True,
+        assemble_kinetic_clip_video(
+            clips=clips,
+            voice_wav=voice_wav,
+            bgm_wav=bgm_wav,
+            timed_beats=timed_beats,
+            total_dur=total_dur,
+            output=output,
+            ffmpeg=ffmpeg,
+            root=root,
+            is_long=is_long,
         )
 
         credits = "\n".join(c.credit for c in clips)
