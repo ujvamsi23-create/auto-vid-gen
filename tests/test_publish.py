@@ -58,6 +58,62 @@ class PublishTests(unittest.TestCase):
             self.assertNotIn("SECRET", str(result.errors))
         self.sender.upload_instagram_reel.assert_called_once()
 
+    def youtube_request(self):
+        self.settings.enable_instagram_upload = False
+        self.settings.enable_youtube_upload = True
+        self.settings.youtube_client_id = self.settings.youtube_client_secret = "test"
+        self.settings.youtube_refresh_token = "test"
+        self.settings.youtube_privacy_status = "private"
+        self.enterContext(patch("google.oauth2.credentials.Credentials"))
+        build = self.enterContext(patch("googleapiclient.discovery.build"))
+        return build.return_value.videos.return_value.insert
+
+    @patch("src.uploader.time.sleep")
+    def test_lost_final_response_probes_existing_youtube_session(self, sleep):
+        from googleapiclient.http import HttpRequest
+        from httplib2 import Response
+        import json
+
+        insert = self.youtube_request()
+        session = "https://youtube.test/resumable"
+        http = Mock()
+        http.request.side_effect = [
+            (Response({"status": "200", "location": session}), b""),
+            ConnectionResetError("lost response"),
+            (Response({"status": "200"}), b'{"id":"accepted"}'),
+        ]
+        insert.side_effect = lambda **kwargs: HttpRequest(
+            http, lambda resp, body: json.loads(body), "https://youtube.test/init",
+            method="POST", body=b"{}", resumable=kwargs["media_body"],
+        )
+        result = self.sender.publish_all(self.path, self.package)
+        self.assertEqual(result.youtube_url, "https://youtube.com/shorts/accepted", result.errors)
+        self.assertEqual(self.sender.publish_all(self.path, self.package).youtube_url, result.youtube_url)
+        insert.assert_called_once()
+        self.assertTrue(insert.call_args.kwargs["media_body"].stream().closed)
+        sleep.assert_called_once_with(2)
+        self.assertEqual(http.request.call_count, 3)
+        probe = http.request.call_args
+        self.assertEqual(probe.args[:2], (session, "PUT"))
+        self.assertEqual(probe.kwargs["headers"]["Content-Range"], "bytes */6")
+
+    @patch("src.uploader.time.sleep")
+    def test_persistent_disconnect_is_bounded_and_keeps_youtube_receipt(self, sleep):
+        insert = self.youtube_request()
+        request = insert.return_value
+        request.resumable_uri = "https://youtube.test/resumable"
+        request.next_chunk.side_effect = ConnectionResetError("SECRET")
+        result = self.sender.publish_all(self.path, self.package)
+        self.assertTrue(result.youtube_interrupted)
+        self.assertFalse(result.quota_or_policy_halt)
+        self.assertIn("Verify publication manually", result.errors[0])
+        self.assertNotIn("SECRET", result.errors[0])
+        self.assertEqual(request.next_chunk.call_count, 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertTrue(insert.call_args.kwargs["media_body"].stream().closed)
+        self.assertIsNone(self.sender.publish_all(self.path, self.package).youtube_url)
+        insert.assert_called_once()
+
     def test_replay_only_failed_platform(self):
         self.settings.enable_youtube_upload = True
         def success(path, package, reserve):

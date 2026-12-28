@@ -11,6 +11,11 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
+if os.getenv("AUTOVID_CHILD_RELOAD_YOUTUBE") == "1":
+    from dotenv import dotenv_values
+    refreshed = dotenv_values(BASE_DIR / ".env").get("YOUTUBE_REFRESH_TOKEN")
+    if refreshed:
+        os.environ["YOUTUBE_REFRESH_TOKEN"] = refreshed
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -48,6 +53,7 @@ class Settings:
     scene_count: int = int(os.getenv("SCENE_COUNT", "10"))
     cleanup_tmp_on_success: bool = _parse_bool(os.getenv("CLEANUP_TMP_ON_SUCCESS"), True)
     cleanup_video_after_upload: bool = _parse_bool(os.getenv("CLEANUP_VIDEO_AFTER_UPLOAD"), True)
+    max_queued_videos: int = int(os.getenv("MAX_QUEUED_VIDEOS", "6"))
     clip_farm_enabled: bool = _parse_bool(os.getenv("ENABLE_CLIP_FARM"), True)
     local_image_ai_enabled: bool = _parse_bool(os.getenv("ENABLE_LOCAL_IMAGE_AI"), True)
     rss_feed_urls: str = os.getenv("RSS_FEED_URLS", "")

@@ -162,8 +162,8 @@ void main() {
     vec3 vv = cross(uu, ww);
     vec3 rd = normalize(uv.x * uu + uv.y * vv + 1.55 * ww);
 
-    // Studio sky backdrop gradient + subtle distant stars
-    vec3 sky = mix(vec3(0.014, 0.024, 0.055), u_secondary * 0.18 + vec3(0.02, 0.04, 0.08), clamp(uv.y + 0.5, 0.0, 1.0));
+    // Studio sky backdrop gradient + subtle distant stars (rich obsidian contrast)
+    vec3 sky = mix(vec3(0.010, 0.018, 0.042), u_secondary * 0.085 + vec3(0.018, 0.032, 0.068), clamp(uv.y + 0.5, 0.0, 1.0));
     float starSeed = hash12(floor(gl_FragCoord.xy * 0.35));
     if (starSeed > 0.9965) {
         sky += vec3(0.55) * (0.5 + 0.5 * sin(u_time * 2.0 + starSeed * 60.0));

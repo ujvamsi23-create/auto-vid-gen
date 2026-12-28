@@ -25,4 +25,6 @@ scripts/run_cleanup.ps1
 *secret*.json
 *token*.json
 *.sqlite3*
+training/auto_curriculum.jsonl
+training/merged_curriculum.jsonl
 

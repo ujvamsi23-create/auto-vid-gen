@@ -16,6 +16,7 @@ import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 import numpy as np
 
+from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import compute_framing_plan, score_clip_alignment
 
 
@@ -151,6 +152,7 @@ def synthesize_continuous_speech(
                         str(wav_path),
                     ],
                     check=True,
+                    **hidden_subprocess_kwargs(),
                 )
                 used_edge = True
                 break
@@ -162,7 +164,12 @@ def synthesize_continuous_speech(
 
     if not used_edge:
         (root / "full_text.txt").write_text(full_text, encoding="utf-8")
-        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", SPEECH_FALLBACK], cwd=root, check=True)
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", SPEECH_FALLBACK],
+            cwd=root,
+            check=True,
+            **hidden_subprocess_kwargs(),
+        )
         subprocess.run(
             [
                 ffmpeg,
@@ -180,6 +187,7 @@ def synthesize_continuous_speech(
                 str(wav_path),
             ],
             check=True,
+            **hidden_subprocess_kwargs(),
         )
 
     with wave.open(str(wav_path), "rb") as w:

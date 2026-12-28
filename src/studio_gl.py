@@ -34,6 +34,20 @@ def default_scene_for_genre(genre: str) -> str:
     return "terrain_grid"
 
 
+def pick_scene_for_story(topic: str, genre: str) -> str:
+    """Choose the best-fitting 3D environment from topic keywords before falling back to genre."""
+    low = f"{topic} {genre}".lower()
+    if any(k in low for k in ("ocean", "sea", "deep", "water", "ship", "coral", "wave", "maritime", "strait", "island")):
+        return "ocean_horizon"
+    if any(k in low for k in ("planet", "orbit", "space", "star", "galaxy", "moon", "mars", "cosmos", "solar", "nebula")):
+        return "orbital_cosmos"
+    if any(k in low for k in ("brain", "mind", "paradox", "psychology", "chip", "neural", "code", "compute", "algorithm", "ai")):
+        return "neural_lattice"
+    if any(k in low for k in ("history", "ancient", "roman", "stone", "monument", "empire", "bronze", "pyramid", "tower")):
+        return "kinetic_monolith"
+    return default_scene_for_genre(genre)
+
+
 def compute_speech_pulse(wav_path: Path, fps: int, total_frames: int) -> list[float]:
     """Return smoothed 0..1 amplitude envelope aligned to video frames for audio-reactive 3D lighting."""
     try:

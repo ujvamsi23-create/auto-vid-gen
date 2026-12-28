@@ -111,6 +111,20 @@ class PipelineRunner:
             )
             return 2
 
+        max_queued = int(getattr(self.settings, "max_queued_videos", 6) or 0)
+        publishing_enabled = self.settings.enable_youtube_upload or self.settings.enable_instagram_upload
+        if not self.skip_upload and publishing_enabled and max_queued > 0:
+            queued_count = self.db.count_queued_unuploaded_videos()
+            if queued_count >= max_queued:
+                self.logger.info(
+                    "Upload queue reached limit (%d/%d pending videos not uploaded); skipping generation.",
+                    queued_count,
+                    max_queued,
+                )
+                return 0
+
+        # An upload limit may expire mid-render. Keep this video behind the backlog.
+        defer_upload = self.settings.enable_youtube_upload and self.db.get_upload_cooldown_remaining() > 0
         run_id = str(uuid.uuid4())
         work_dir = self.settings.tmp_dir / run_id
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +197,12 @@ class PipelineRunner:
                 run_succeeded = True
                 return 0
 
+            if defer_upload or (self.settings.enable_youtube_upload and self.db.get_upload_cooldown_remaining() > 0):
+                self.db.update_episode(run_id, status="QUEUED_UPLOAD", video_path=str(final_mp4), package=package)
+                self.logger.info("Queued %s for automatic upload after YouTube's limit resets", run_id)
+                run_succeeded = True
+                return 0
+
             report = self.uploader.publish_all(final_mp4, package)
             if report.quota_or_policy_halt:
                 self.db.set_halt(True, "; ".join(report.errors or ["Quota or policy limit reached"]))
@@ -193,6 +213,13 @@ class PipelineRunner:
                         cooldown,
                         "; ".join(report.errors or ["YouTube daily upload limit reached"]),
                     )
+                    self.db.update_episode(
+                        run_id, status="QUEUED_UPLOAD", video_path=str(final_mp4), package=package,
+                        instagram_url=report.instagram_url, error_message="; ".join(report.errors or []),
+                    )
+                    self.logger.info("YouTube limit reached. Queued %s for automatic upload", run_id)
+                    run_succeeded = True
+                    return 0
 
             if report.errors:
                 status = "PARTIAL_PUBLISHED" if (report.youtube_url or report.instagram_url) else "UPLOAD_FAILED"
@@ -221,7 +248,8 @@ class PipelineRunner:
             )
             if (self.video_format in {"longform", "clip_long"} or package.get("format") == "16:9") and report.youtube_url:
                 after_publish(self.settings, run_id, self.logger)
-            if self.settings.cleanup_video_after_upload and report.youtube_url:
+            upload_confirmed = not report.errors and bool(report.youtube_url or report.instagram_url)
+            if self.settings.cleanup_video_after_upload and upload_confirmed:
                 delete_video_file(final_mp4, self.logger)
                 self.db.clear_video_path(run_id)
                 cleanup_published_videos(

@@ -22,6 +22,7 @@ from src.db import HistoryDB
 from src.media_utils import USER_AGENT, TimedBeat, synthesize_continuous_speech
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
 from src.ollama_client import generate as generate_ollama
+from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
     compute_framing_plan,
@@ -300,7 +301,7 @@ def _synthesize_skit_dialogue(
         for b in beats:
             all_beats.append(
                 TimedBeat(
-                    text=f"[{speaker.title()}] {b.text}",
+                    text=b.text,
                     start_sec=offset_sec + b.start_sec,
                     end_sec=offset_sec + b.end_sec,
                     frame_count=b.frame_count,
@@ -484,14 +485,16 @@ def assemble_kinetic_clip_video(
         subprocess.run(
             [
                 ffmpeg, "-y", "-loglevel", "error",
-                "-stream_loop", "-1", "-ss", f"{ss_offset:.1f}", "-t", f"{seg_len:.2f}",
+                "-nostdin", "-stream_loop", "-1", "-ss", f"{ss_offset:.1f}", "-t", f"{seg_len:.2f}",
                 "-i", str(src.path),
-                "-an",
+                "-an", "-t", f"{seg_len:.2f}",
                 "-vf", vf_filter,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
                 str(seg_out),
             ],
             check=True,
+            timeout=max(180, int(seg_len * 30)),
+            **hidden_subprocess_kwargs(),
         )
         seg_files.append(seg_out)
 
@@ -520,6 +523,7 @@ def assemble_kinetic_clip_video(
         ],
         cwd=root,
         check=True,
+        **hidden_subprocess_kwargs(),
     )
     audit_rendered_video(output, w, h, ffmpeg, min_duration_sec=min(3.0, total_dur * 0.7))
     return output

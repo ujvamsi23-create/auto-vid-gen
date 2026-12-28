@@ -18,6 +18,7 @@ import requests
 
 from src.catchup import acquire_pipeline_lock
 from src.media_utils import create_gradient_backdrop
+from src.process_utils import hidden_subprocess_kwargs
 from src.uploader import YOUTUBE_TOKEN_URI, YOUTUBE_UPLOAD_SCOPE
 
 
@@ -85,7 +86,7 @@ def encode_image(source, target):
     result = subprocess.run([ffmpeg, "-loglevel", "error", "-nostdin", "-i", str(source.resolve()),
         "-vf", "scale=1280:720:flags=lanczos,setsar=1", "-frames:v", "1", "-q:v", "2",
         "-pix_fmt", "yuvj444p", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-        capture_output=True, check=True, timeout=45)
+        capture_output=True, check=True, timeout=45, **hidden_subprocess_kwargs())
     check_image(result.stdout)
     atomic_write(target, result.stdout)
 

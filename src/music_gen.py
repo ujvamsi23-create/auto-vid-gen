@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from src.process_utils import hidden_subprocess_kwargs
+
 
 # Expressive jazz/cinematic chord voicings (Hz) grouped by mood.
 PROGRESSIONS: dict[str, tuple[float, list[tuple[float, ...]]]] = {
@@ -230,6 +232,7 @@ def prepare_background_music(
                 str(out_wav),
             ],
             check=True,
+            **hidden_subprocess_kwargs(),
         )
         return out_wav
 

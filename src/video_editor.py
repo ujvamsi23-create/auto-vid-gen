@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from src.config import Settings
+from src.process_utils import hidden_subprocess_kwargs
 from src.visual_gen import SceneAsset
 
 
@@ -25,7 +26,7 @@ class VideoEditor:
 
     def _run_ffmpeg(self, args: list[str]) -> None:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, **hidden_subprocess_kwargs())
         if result.returncode != 0:
             raise RuntimeError(f"FFmpeg failed ({result.returncode}): {result.stderr.strip()}")
 
@@ -40,7 +41,7 @@ class VideoEditor:
             "default=noprint_wrappers=1:nokey=1",
             str(media_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, **hidden_subprocess_kwargs())
         return float(result.stdout.strip())
 
     def _build_scene_clip(self, asset: SceneAsset, target_duration: float, out_clip: Path, index: int) -> None:

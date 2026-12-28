@@ -27,6 +27,7 @@ class UnconfirmedPublication(RuntimeError):
 
 YOUTUBE_UPLOAD_SCOPE = ["https://www.googleapis.com/auth/youtube.upload"]
 YOUTUBE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+YOUTUBE_CONNECTION_ERRORS = (ConnectionError, TimeoutError, requests.ConnectionError, requests.Timeout)
 
 
 @dataclass
@@ -38,6 +39,7 @@ class PublishReport:
     errors: list[str] | None = None
     quota_or_policy_halt: bool = False
     upload_cooldown_hours: float = 0.0
+    youtube_interrupted: bool = False
 
 
 class Uploader:
@@ -59,7 +61,7 @@ class Uploader:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
-        from googleapiclient.http import MediaFileUpload
+        from googleapiclient.http import MediaIoBaseUpload
 
         creds = Credentials(
             token=None,
@@ -114,21 +116,37 @@ class Uploader:
             },
         }
 
-        media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
-        request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-
         self.logger.info("Uploading '%s' to YouTube as a %s...", title, "long-form video" if is_longform else "Short")
-        response = None
-        mark_sending()
-        while response is None:
-            status, response = request.next_chunk(num_retries=3)
-            if status:
-                self.logger.info("YouTube upload progress: %.1f%%", status.progress() * 100.0)
+        with video_path.open("rb") as stream:
+            media = MediaIoBaseUpload(stream, mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
+            request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+            mark_sending()
+            video_id = self._send_youtube_chunks(request)
 
-        video_id = response["id"]
         url = f"https://www.youtube.com/watch?v={video_id}" if is_longform else f"https://youtube.com/shorts/{video_id}"
         self.logger.info("YouTube %s published: %s", "video" if is_longform else "Short", url)
         return url
+
+    def _send_youtube_chunks(self, request) -> str:
+        response = None
+        resume_attempts = 0
+        while response is None:
+            try:
+                status, response = request.next_chunk(num_retries=3)
+            except YOUTUBE_CONNECTION_ERRORS:
+                # After a broken PUT the client probes the same session for
+                # committed bytes (or the final ID). Never start a second insert.
+                if not request.resumable_uri or resume_attempts >= 3:
+                    raise
+                resume_attempts += 1
+                delay = 2 ** resume_attempts
+                self.logger.warning("YouTube transfer interrupted. Resuming the same session in %ds", delay)
+                time.sleep(delay)
+                continue
+            if status:
+                self.logger.info("YouTube upload progress: %.1f%%", status.progress() * 100.0)
+
+        return response["id"]
 
     def upload_instagram_reel(self, video_path: Path, package: dict[str, Any], mark_sending: Callable[[], None] = lambda: None) -> str:
         """Use Facebook Login with a professional account and linked Page."""
@@ -257,24 +275,36 @@ class Uploader:
                         except Exception:
                             detail = ""
                     message = f"{name} failed ({type(exc).__name__}, HTTP {status or 'unknown'}){detail}"
-                    if status == 400:
+                    low_msg = message.lower()
+                    is_daily_upload_cap = name == "youtube" and status in (400, 403, 429) and (
+                        "uploadlimitexceeded" in low_msg
+                        or "dailylimitexceeded" in low_msg
+                        or "exceeded the number of videos" in low_msg
+                    )
+                    # A confirmed upload-limit rejection did not publish a video.
+                    if status == 400 or is_daily_upload_cap:
                         with db:
                             db.execute("DELETE FROM receipts WHERE platform=? AND sha256=? AND url IS NULL", (name, fingerprint))
                     pending = db.execute("SELECT 1 FROM receipts WHERE platform=? AND sha256=? "
                                          "AND url IS NULL", (name, fingerprint)).fetchone()
                     if pending:
                         message += f" Verify publication manually before retrying SHA256 {fingerprint}."
-                    low_msg = message.lower()
-                    is_daily_upload_cap = (
-                        "uploadlimitexceeded" in low_msg
-                        or "dailylimitexceeded" in low_msg
-                        or "exceeded the number of videos" in low_msg
-                    )
-                    if is_daily_upload_cap:
+                    if name == "youtube" and not pending and type(exc).__name__ == "RefreshError" and any(
+                        isinstance(arg, dict) and arg.get("error") == "invalid_grant" for arg in exc.args
+                    ):
+                        message = "YouTube OAuth invalid_grant - renew upload consent"
+                        report.quota_or_policy_halt = True
+                    elif is_daily_upload_cap:
                         report.upload_cooldown_hours = 6.0
-                    if pending or status in {401, 403, 429} or any(
+                    elif status in {401, 403, 429} or any(
                         word in str(exc).lower() for word in ("quota", "policy", "copyright")
                     ):
+                        report.quota_or_policy_halt = True
+                    elif name == "youtube" and status is None and isinstance(exc, YOUTUBE_CONNECTION_ERRORS):
+                        # The NULL receipt and manual-review marker hold only
+                        # this MP4. A dropped connection is not a channel ban.
+                        report.youtube_interrupted = True
+                    elif pending:
                         report.quota_or_policy_halt = True
                     self.logger.error(message)
                     report.errors.append(message)

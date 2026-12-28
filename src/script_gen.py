@@ -369,10 +369,12 @@ class ScriptGenerator:
             return f"""Genre: {active_niche} ({self.settings.language}){style_note}
 Duration: {seconds}s (~{max(65, int(1.5*seconds))}-{int(2.2*seconds)} spoken words, 5-7 punchy sentences).
 Retention structure:
-1. Open in the very first sentence with a striking paradox, visual contrast, or high-stakes mystery (never a slow intro).
-2. Escalate with a sharp unexpected twist in the middle sentences so viewers watch through to the payoff.
-3. Close smoothly with one tasteful Like & Subscribe nudge tied to tomorrow's discovery (never shouty or repetitive).
-Title: high-CTR curiosity gap under 55 characters.
+1. Open with a concrete observation in eight words or fewer. Skip greetings, generic setup and "Imagine".
+2. Give one clear explanation by sentence three. Use a familiar comparison and one surprising detail.
+3. Resolve the opening question. End on a specific prediction the viewer can try. No generic subscription request.
+Do not invent discoveries, dates, quotations or sources. Clearly identify fictional premises as fiction.
+Never promise footage, audio samples, tests or objects the renderer cannot show. No spoken production notes.
+Title: name the phenomenon and the puzzle in under 55 characters. Deliver the answer in the narration.
 Choose your own visual_scene (orbital_cosmos, kinetic_monolith, ocean_horizon, neural_lattice, terrain_grid) and camera_motion (slow_orbit, dolly_push, flyover) that best fits your story.
 {seeds_block}
 Do NOT repeat any of these covered topics:
@@ -444,7 +446,8 @@ Return strict JSON with this exact structure:
             "clean summary recap frame",
         ]
         if str(package.get("visual_scene", "")).strip().lower() not in {"orbital_cosmos", "kinetic_monolith", "ocean_horizon", "neural_lattice", "terrain_grid"}:
-            package["visual_scene"] = "orbital_cosmos"
+            from src.studio_gl import pick_scene_for_story
+            package["visual_scene"] = pick_scene_for_story(str(package.get("topic") or package.get("title") or ""), str(package.get("genre") or ""))
         if str(package.get("camera_motion", "")).strip().lower() not in {"slow_orbit", "dolly_push", "flyover"}:
             package["camera_motion"] = "slow_orbit"
         if not str(package.get("character_anchor", "")).strip():

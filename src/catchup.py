@@ -120,8 +120,12 @@ def retry_missed_uploads(runner) -> int:
     """Complete any pending/failed YouTube uploads whose MP4 still exists locally."""
     if runner.skip_upload or not runner.settings.enable_youtube_upload:
         return 0
+    if runner.db.is_halted() or runner.db.get_upload_cooldown_remaining() > 0:
+        return 0
     completed = 0
     for item in runner.db.get_retryable_uploads():
+        if completed and runner.db.get_upload_cooldown_remaining() > 0:
+            break
         run_id = item["run_id"]
         video_path = Path(item["video_path"])
         if not video_path.is_file():
@@ -146,7 +150,7 @@ def retry_missed_uploads(runner) -> int:
             )
             runner.db.update_episode(
                 run_id,
-                status="UPLOAD_FAILED",
+                status="QUEUED_UPLOAD",
                 error_message="; ".join(report.errors or ["YouTube daily upload limit reached"]),
             )
             break
@@ -159,6 +163,10 @@ def retry_missed_uploads(runner) -> int:
                 instagram_url=report.instagram_url,
                 error_message="; ".join(report.errors),
             )
+            if getattr(report, "youtube_interrupted", False) is True:
+                # Let the worker recheck connectivity before risking another file.
+                runner.logger.warning("YouTube connection lost. Ending this replay pass at %s.", run_id)
+                break
             continue
         runner.db.update_episode(
             run_id,
@@ -170,7 +178,7 @@ def retry_missed_uploads(runner) -> int:
             from src.thumbnails import after_publish
 
             after_publish(runner.settings, run_id, runner.logger)
-        if runner.settings.cleanup_video_after_upload and report.youtube_url:
+        if runner.settings.cleanup_video_after_upload and not report.errors and (report.youtube_url or report.instagram_url):
             delete_video_file(video_path, runner.logger)
             runner.db.clear_video_path(run_id)
         completed += 1
@@ -230,12 +238,36 @@ def run_startup_catchup(settings: Settings, logger: logging.Logger, runner_facto
             longform_24h,
             settings.longform_runs_per_day,
         )
+        max_queued = int(getattr(settings, "max_queued_videos", 6) or 0)
+        publishing_enabled = settings.enable_youtube_upload or settings.enable_instagram_upload
+        if not skip_upload and publishing_enabled and max_queued > 0:
+            queued_count = db.count_queued_unuploaded_videos()
+            if queued_count >= max_queued:
+                logger.info(
+                    "Startup catch-up skipped new generation: upload queue full (%d/%d un-uploaded videos).",
+                    queued_count,
+                    max_queued,
+                )
+                cleanup_published_videos(db=db, output_dir=settings.output_dir, tmp_dir=settings.tmp_dir, logger=logger)
+                return 0
+
         overall_rc = 0
         for idx, fmt in enumerate(plan, start=1):
             if db.is_halted():
                 logger.error("Stopping catch-up at item %d/%d due to manual-review halt.", idx, len(plan))
                 overall_rc = 2
                 break
+            if not skip_upload and publishing_enabled and max_queued > 0:
+                queued_count = db.count_queued_unuploaded_videos()
+                if queued_count >= max_queued:
+                    logger.info(
+                        "Stopping catch-up at item %d/%d: upload queue reached %d/%d un-uploaded videos.",
+                        idx,
+                        len(plan),
+                        queued_count,
+                        max_queued,
+                    )
+                    break
             runner = runner_factory(settings=settings, skip_upload=skip_upload, video_format=fmt)
             rc = runner._execute_once()
             if rc != 0:

@@ -186,6 +186,7 @@ class HistoryDB:
         youtube_url: str | None = None,
         instagram_url: str | None = None,
         error_message: str | None = None,
+        package: dict[str, Any] | None = None,
     ) -> None:
         """Update execution status, media paths, or published URLs for a run."""
         now = datetime.now(timezone.utc).isoformat()
@@ -194,6 +195,7 @@ class HistoryDB:
                 """
                 UPDATE episodes
                 SET status = ?,
+                    script_json = COALESCE(?, script_json),
                     video_path = COALESCE(?, video_path),
                     youtube_url = COALESCE(?, youtube_url),
                     instagram_url = COALESCE(?, instagram_url),
@@ -201,23 +203,47 @@ class HistoryDB:
                     updated_at = ?
                 WHERE run_id = ?
                 """,
-                (status, video_path, youtube_url, instagram_url, error_message, now, run_id),
+                (status, json.dumps(package, ensure_ascii=False) if package is not None else None,
+                 video_path, youtube_url, instagram_url, error_message, now, run_id),
             )
 
     def get_published_videos_on_disk(self) -> list[tuple[str, str]]:
-        """Return (run_id, video_path) pairs for videos already published to YouTube."""
+        """Return (run_id, video_path) pairs for videos already published."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT run_id, COALESCE(video_path, '') AS video_path
                 FROM episodes
                 WHERE status = 'PUBLISHED'
-                  AND COALESCE(youtube_url, '') != ''
+                  AND (COALESCE(youtube_url, '') != '' OR COALESCE(instagram_url, '') != '')
                   AND COALESCE(video_path, '') != ''
                 ORDER BY id ASC
                 """
             ).fetchall()
         return [(row["run_id"], row["video_path"]) for row in rows]
+
+    def get_queued_unuploaded_videos(self) -> list[dict[str, Any]]:
+        """Return rendered episodes not yet uploaded whose video file still exists on disk."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, status, video_path
+                FROM episodes
+                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
+                  AND COALESCE(video_path, '') != ''
+                  AND COALESCE(error_message, '') NOT LIKE '%Verify publication manually%'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [
+            {"run_id": row["run_id"], "status": row["status"], "video_path": row["video_path"]}
+            for row in rows
+            if Path(row["video_path"]).is_file()
+        ]
+
+    def count_queued_unuploaded_videos(self) -> int:
+        """Count un-uploaded generated videos currently waiting on disk."""
+        return len(self.get_queued_unuploaded_videos())
 
     def clear_video_path(self, run_id: str) -> None:
         """Clear local video_path once the uploaded MP4 has been removed from disk."""
@@ -235,7 +261,7 @@ class HistoryDB:
                 """
                 SELECT run_id, status, video_path, script_json, COALESCE(error_message, '') AS error_message
                 FROM episodes
-                WHERE status IN ('UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
+                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
                   AND COALESCE(video_path, '') != ''
                   AND COALESCE(error_message, '') NOT LIKE '%Verify publication manually%'
                 ORDER BY id ASC
@@ -255,6 +281,9 @@ class HistoryDB:
                     "package": package,
                 }
             )
+        # Give the three reviewed experiment cuts the first available releases.
+        # The stable sort preserves existing order within both groups.
+        results.sort(key=lambda x: x["package"].get("series") != "perception-v1")
         return results
 
     def expire_stale_in_progress(self, max_age_hours: float = 3.0) -> int:
@@ -354,17 +383,35 @@ class HistoryDB:
                 (reason[:300], now),
             )
 
+    def release_delay(self) -> float:
+        """Opt-in experiment. Use the publication time, never a fixed time slot."""
+        with self._connect() as conn:
+            config = conn.execute("SELECT value FROM pipeline_state WHERE key='growth_trial_v1'").fetchone()
+            if not config:
+                return 0.0
+            trial = json.loads(config["value"])
+            now = datetime.now(timezone.utc)
+            if now >= datetime.fromisoformat(trial["end"]):
+                return 0.0
+            row = conn.execute("""SELECT max(updated_at) AS published FROM episodes
+                WHERE status='PUBLISHED' AND COALESCE(youtube_url,'')!=''""").fetchone()
+            if not row["published"]:
+                return 0.0
+            last = datetime.fromisoformat(row["published"])
+            return max(0.0, (last + timedelta(hours=trial["gap_hours"]) - now).total_seconds())
+
     def get_upload_cooldown_remaining(self) -> float:
         """Return remaining cooldown seconds if YouTube upload rate limit is active, else 0.0."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT value FROM pipeline_state WHERE key = 'upload_cooldown_until'"
             ).fetchone()
+        delay = self.release_delay()
         if row is None or not row["value"]:
-            return 0.0
+            return delay
         try:
             until_dt = datetime.fromisoformat(row["value"])
         except ValueError:
-            return 0.0
+            return delay
         remaining = (until_dt - datetime.now(timezone.utc)).total_seconds()
-        return max(0.0, remaining)
+        return max(delay, remaining)

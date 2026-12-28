@@ -30,6 +30,7 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
     ensure_tasteful_subscribe_cta,
@@ -255,6 +256,7 @@ def _encode_video(cmd: list[str], root: Path, frames: Callable[[], Iterator[byte
         sent = 0
         with tempfile.TemporaryFile(dir=root) as errors, subprocess.Popen(
             [*cmd, *options, target.name], stdin=subprocess.PIPE, cwd=root, stderr=errors, bufsize=0,
+            **hidden_subprocess_kwargs(),
         ) as proc:
             for pixels in frames():
                 try:
@@ -382,6 +384,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
              "-filter_complex", audio_filter,
              "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(audio_path)],
             capture_output=True,
+            **hidden_subprocess_kwargs(),
         )
         if mix.returncode:
             raise RuntimeError("FFmpeg audio mix failed: " + mix.stderr.decode(errors="replace")[-1500:])

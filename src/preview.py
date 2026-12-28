@@ -23,6 +23,7 @@ from src.media_utils import (
     synthesize_continuous_speech,
 )
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
     ensure_tasteful_subscribe_cta,
@@ -33,7 +34,7 @@ from src.studio_gl import (
     SCENE_ARCHETYPES,
     build_minimal_overlay,
     compute_speech_pulse,
-    default_scene_for_genre,
+    pick_scene_for_story,
     render_studio_frames,
 )
 
@@ -407,7 +408,7 @@ def render(story, output):
             try:
                 scene_name = str(story.get("visual_scene") or "").strip().lower()
                 if scene_name not in SCENE_ARCHETYPES:
-                    scene_name = default_scene_for_genre(genre)
+                    scene_name = pick_scene_for_story(str(story.get("topic") or story.get("title") or ""), genre)
                 cam_motion = str(story.get("camera_motion") or "slow_orbit").strip().lower()
                 if cam_motion not in CAMERA_MOTIONS:
                     cam_motion = "slow_orbit"
@@ -499,7 +500,7 @@ def render(story, output):
             slot_total_frames[slot_id] = slot_total_frames.get(slot_id, 0) + beat.frame_count
 
         hook_frames = int(FPS * 2.5)
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root) as proc:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=root, **hidden_subprocess_kwargs()) as proc:
             if gl_stream is not None:
                 first_gl, rest_gl = gl_stream
                 proc.stdin.write(first_gl)

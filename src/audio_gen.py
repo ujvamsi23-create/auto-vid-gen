@@ -13,6 +13,7 @@ import soundfile as sf
 import torch
 
 from src.config import Settings
+from src.process_utils import hidden_subprocess_kwargs
 
 
 @dataclass
@@ -81,7 +82,7 @@ class AudioGenerator:
             str(output_wav),
         ]
         self.logger.info("Synthesizing voiceover with Piper TTS")
-        subprocess.run(cmd, input=text, text=True, check=True)
+        subprocess.run(cmd, input=text, text=True, check=True, **hidden_subprocess_kwargs())
 
     def _transcribe_to_srt(self, wav_path: Path, srt_path: Path, max_words_per_cue: int = 4) -> None:
         from faster_whisper import WhisperModel

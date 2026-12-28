@@ -11,6 +11,8 @@ from typing import Any
 
 from PIL import Image
 
+from src.process_utils import hidden_subprocess_kwargs
+
 
 STOP_WORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when", "where",
@@ -114,13 +116,20 @@ def probe_media_dimensions(media_path: Path, ffmpeg_bin: str = "") -> tuple[int,
             capture_output=True,
             text=True,
             timeout=10,
+            **hidden_subprocess_kwargs(),
         )
         m = re.search(r"(\d{3,5})x(\d{3,5})", res.stdout)
         if m:
             return int(m.group(1)), int(m.group(2))
 
     if ffmpeg_bin:
-        res = subprocess.run([ffmpeg_bin, "-i", str(media_path)], capture_output=True, text=True, timeout=10)
+        res = subprocess.run(
+            [ffmpeg_bin, "-i", str(media_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            **hidden_subprocess_kwargs(),
+        )
         m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", res.stderr)
         if m:
             return int(m.group(1)), int(m.group(2))
@@ -187,6 +196,7 @@ def audit_rendered_video(
         capture_output=True,
         text=True,
         timeout=45,
+        **hidden_subprocess_kwargs(),
     )
     info = res.stderr
     dim_m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", info)
