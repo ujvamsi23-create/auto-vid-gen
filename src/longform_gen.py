@@ -143,13 +143,17 @@ class LongformScriptGenerator:
 
     def _generate_outline(self, dossier: NewsDossier, chapter_count: int, attempt: int = 0) -> dict[str, Any]:
         facts_block = "\n".join(f"- {f[:380]}" for f in dossier.summary_facts[:8])
+        def short_text(limit: int) -> dict[str, Any]:
+            return {"type": "string", "minLength": 1, "maxLength": limit}
+
         schema = {
             "type": "object",
+            "additionalProperties": False,
             "required": ["title", "description", "hashtags", "chapters"],
             "properties": {
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "hashtags": {"type": "array", "minItems": 2, "maxItems": 6, "items": {"type": "string"}},
+                "title": short_text(75),
+                "description": short_text(220),
+                "hashtags": {"type": "array", "minItems": 2, "maxItems": 4, "items": short_text(32)},
                 "visual_scene": {
                     "type": "string",
                     "enum": ["orbital_cosmos", "kinetic_monolith", "ocean_horizon", "neural_lattice", "terrain_grid"],
@@ -164,11 +168,11 @@ class LongformScriptGenerator:
                     "maxItems": chapter_count,
                     "items": {
                         "type": "object",
-                        "required": ["chapter_number", "chapter_title", "focus_angle"],
+                        "additionalProperties": False,
+                        "required": ["chapter_title", "focus_angle"],
                         "properties": {
-                            "chapter_number": {"type": "integer"},
-                            "chapter_title": {"type": "string"},
-                            "focus_angle": {"type": "string"},
+                            "chapter_title": short_text(55),
+                            "focus_angle": short_text(110),
                         },
                     },
                 },
@@ -182,15 +186,34 @@ Source: {dossier.source_name} ({dossier.published_at})
 Facts:
 {facts_block}
 
-Rules:
-- Chapter 1 must open with the immediate hook/stakes and why this matters globally today.
-- Middle chapters must cover historical context, key actors/geography, and geopolitical/economic ripple effects.
-- Final chapter must summarize what to watch next without fabricating predictions.
-- Choose visual_scene and camera_motion from the schema enums to direct the 3D environment.
-- Keep title compelling and under 75 characters. Hashtags must start with # without spaces.
-Return JSON strictly matching the schema."""
-        outline = self._call_ollama_json(prompt, schema=schema, num_predict=1024 if not attempt else 1280)
+Write only an outline. Give the film a short title and a one-sentence description.
+Open with a specific question, develop a different factual detail in each chapter, then answer the question.
+For each chapter write a 2-5 word heading and one focus sentence under 15 words. Do not write narration.
+Do not invent events, numbers, consequences or predictions. Return only the requested JSON."""
+        if attempt:
+            # A local model can loop in a nested array until the token cap. Give
+            # each chapter a fixed slot on retry, without optional production hints.
+            slots = {"title": short_text(75), "description": short_text(140)}
+            for i in range(1, chapter_count + 1):
+                slots[f"heading_{i}"] = short_text(45)
+                slots[f"focus_{i}"] = short_text(85)
+            schema = {"type": "object", "additionalProperties": False,
+                      "properties": slots, "required": list(slots)}
+            prompt += "\nUse flat heading_1, focus_1, heading_2, focus_2 fields and continue in order."
+        else:
+            prompt += "\nUse a chapters array of chapter_title and focus_angle pairs. Include 2-4 relevant hashtags."
+        outline = self._call_ollama_json(prompt, schema=schema, num_predict=200 + 80 * chapter_count)
+        if attempt:
+            outline = {
+                "title": outline.get("title"), "description": outline.get("description"),
+                "hashtags": [f"#{dossier.category}", "#documentary"],
+                "chapters": [{"chapter_title": outline.get(f"heading_{i}"),
+                              "focus_angle": outline.get(f"focus_{i}")}
+                             for i in range(1, chapter_count + 1)],
+            }
         _check_outline(outline, chapter_count)
+        for i, chapter in enumerate(outline["chapters"], 1):
+            chapter["chapter_number"] = i
         return outline
 
     def _generate_chapter_body(

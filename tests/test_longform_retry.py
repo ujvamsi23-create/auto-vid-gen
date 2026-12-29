@@ -95,10 +95,30 @@ class ChapterRecovery(unittest.TestCase):
         self.assertTrue(all("Chapter 6 of 6" in p for p in self.prompts()[-3:]))
 
     def test_outline_retry_before_chapter_one(self):
-        self.post.side_effect = [response({}, "length"), *self.first_five(), body(6), Mock()]
-        self.gen.generate_longform_package("job")
-        self.assertEqual(self.prompts()[0], self.prompts()[1])
+        flat = {"title": "Six gates", "description": "Water levels"}
+        for i in range(1, 7):
+            flat[f"heading_{i}"] = f"Gate {i}"
+            flat[f"focus_{i}"] = f"Flow through gate {i}"
+        self.post.side_effect = [response({}, "length"), response(flat),
+                                 *(body(i) for i in range(1, 7)), Mock()]
+        package = self.gen.generate_longform_package("job")
+        calls = [c.kwargs["json"] for c in self.post.call_args_list if "prompt" in c.kwargs["json"]]
+        self.assertIn("chapters", calls[0]["format"]["required"])
+        self.assertEqual(set(calls[1]["format"]["required"]), set(flat))
+        self.assertNotIn("chapters", calls[1]["format"]["properties"])
+        self.assertIn("Flow through gate 6", self.prompts()[-1])
+        self.assertEqual(package["chapters"][-1]["chapter_title"], "Gate 6")
+        self.assertEqual(package["hashtags"], ["#history", "#documentary"])
         self.assertEqual(len(self.prompts()), 8)
+
+    def test_partial_outline_cannot_bypass_review_on_retry(self):
+        incomplete = response(dict(title="Six gates", description="Water levels", heading_1="Gate 1"))
+        self.post.side_effect = [response({}, "length"), incomplete, incomplete, Mock()]
+        with self.assertRaisesRegex(ValueError, "Incomplete documentary outline"):
+            self.gen.generate_longform_package("job")
+        self.assertEqual(len(self.prompts()), 3)
+        self.assertIsNone(self.gen._load_draft(6, "auto"))
+        self.assertEqual(self.db.get_recent_topics(), [])
 
     def test_bad_request_fails_without_retry(self):
         self.post.side_effect = [http_error(400), Mock()]
