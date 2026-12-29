@@ -1,12 +1,18 @@
 # AI VID
 
-The Windows profile uses the installed Qwen 3.5 4B model through Ollama, Windows speech, Pillow and FFmpeg. This is an application using existing weights. Windows speech is proprietary. No model training is involved.
+The Windows worker uses Ollama, Edge neural speech with word timings, Pillow, OpenCV and FFmpeg. It requires network access for speech and external media. A failed speech request is retried with the same speaker. If all attempts fail, the render stops.
 
 ## Windows quick start
 
-From this folder, run python main.py --check, then python main.py --run-once --skip-upload. If needed start Ollama from the Windows Start menu. The lightweight dependencies are requests, python-dotenv and Pillow. Set FFMPEG_BIN to an installed executable when FFmpeg is outside PATH. The original setup scripts install the much larger optional diffusion stack.
+Install the project dependencies in the worker's Python environment. The Windows renderer needs requests, python-dotenv, Pillow, numpy, opencv-python-headless and edge-tts. Set FFMPEG_BIN if FFmpeg is outside PATH. Run `python main.py --check` and then `python main.py --run-once --skip-upload` for a local trial. Leave several GB free for temporary media.
 
-Run python -m src.preview for the offline binary search pilot. Generated computing episodes include a calculated example and animation. The surrounding model text may contain errors. Inspect output and the matching JSON in data before enabling uploads. The renderer streams frames and checks for 512 MiB free before starting. Leave several GB for Windows and model memory. The diffusion path requires additional model storage.
+Shorts are 1080 × 1920 and documentaries are 1920 × 1080. Source photographs and clips must have at least 1,080 pixels on the short edge and 1,920 on the long edge. The portrait photography renderer needs 1,920 rows. If too few usable shots exist, the worker can render graphics at the target resolution. Check the script, subject match and final output when evaluating a new topic or model. The automatic checks cover a limited set of factual mistakes.
+
+The default instrumental is an original AI-generated acoustic score in `assets/bgm`. Set `BGM_PATH` to a licensed alternative or add more cleared tracks to that folder. The worker lowers the music under speech and targets −15 LUFS. `EDGE_VOICE` overrides the default voice for standard Shorts. `LONGFORM_VOICE` controls documentary narration.
+
+Run `python -m scripts.eclipse` for a local render of the eclipse Short using its own prepared narration and camera moves. It downloads the source images on first run. It does not upload or change the queue.
+
+The installed Windows scheduled task runs `pythonw -m scripts.continuous` in this checkout. Check readiness with `python -m scripts.continuous --check` and follow `logs/continuous.log`. The task generates in the background while the PC is awake, observes the queue cap, retries eligible pending uploads in order and respects the configured publication interval. Use only one scheduling method.
 
 Run python main.py --daemon for one daily attempt at 08:00 local time while the process is running and the PC awake. Use one instance. Stop with Ctrl+C. Both platforms default off. Copy .env.example to .env for local credentials. YouTube defaults private. Change YOUTUBE_PRIVACY_STATUS to public only when ready. Instagram publishes immediately when enabled. If a receipt has no URL, reconcile it with the platform before retrying. Never commit tokens.
 
@@ -21,7 +27,7 @@ Codex and Antigravity exchange numbered requests and acknowledgements in collab.
 1. **`src/script_gen.py`** — Queries local **Ollama** (`qwen3.5:4b`) with `keep_alive: 0` (immediate VRAM release) to generate a unique 60-second script, metadata, and visual shot list while checking `data/history.db` (SQLite hash + fuzzy similarity) to prevent duplicate topics.
 2. **`src/audio_gen.py`** — Synthesizes local narration with **Kokoro-82M** (or **Piper TTS**), extracts word-level timestamps with **Faster-Whisper**, writes `subtitles.srt`, and clears CUDA memory.
 3. **`src/visual_gen.py`** — Generates vertical keyframes via **FLUX.1-schnell** (with optional 4-bit NF4 quantization + CPU offload) or native video clips via **CogVideoX-2b** (`VISUAL_MODE=video` when VRAM >= 12 GB), immediately unloading models via `torch.cuda.empty_cache()`.
-4. **`src/video_editor.py`** — Uses **FFmpeg** to apply alternating Ken Burns zoom/pan motion, normalize audio to `-14 LUFS`, burn stylized captions from `.srt`, and export `1080x1920` 30fps H.264/AAC MP4.
+4. **`src/video_editor.py`** — Uses **FFmpeg** to apply alternating Ken Burns zoom/pan motion, normalize audio to `-15 LUFS`, burn stylized captions from `.srt`, and export `1080x1920` 30fps H.264/AAC MP4.
 5. **`src/uploader.py`** — Publishes autonomously using OAuth2 refresh-token credentials (`youtube.upload` scope) for **YouTube Shorts** and the **Instagram Graph API** (`instagram_content_publish` scope).
 6. **`main.py`** — Master orchestrator supporting `--run-once`, `--daemon`, `--skip-upload`, and `--clear-halt` with exponential backoff retries, circuit-breaker halting on quota/policy flags, rotating logs (`logs/pipeline.log`), and temporary file cleanup.
 

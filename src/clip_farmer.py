@@ -26,7 +26,7 @@ from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
     compute_framing_plan,
-    ensure_tasteful_subscribe_cta,
+    full_hd,
     probe_media_dimensions,
     score_clip_alignment,
     validate_pre_render_package,
@@ -52,9 +52,9 @@ CLIP_THEMES: tuple[tuple[str, str, str], ...] = (
 )
 
 COMEDY_VOICES: dict[str, tuple[str, str]] = {
-    "ROHAN": ("en-IN-PrabhatNeural", "+4%"),
+    "ROHAN": ("en-IN-PrabhatNeural", "-2%"),
     "MISHRA": ("en-US-BrianMultilingualNeural", "+0%"),
-    "NOVA": ("en-US-EmmaMultilingualNeural", "+2%"),
+    "NOVA": ("en-US-EmmaMultilingualNeural", "-3%"),
 }
 
 
@@ -88,7 +88,7 @@ def fetch_claim_free_clips(
     if not search_queries:
         return clips
 
-    # 1. NASA Image & Video Library (100% US Government Public Domain)
+    # 1. NASA Image & Video Library (original NASA footage)
     for q in search_queries:
         if len(clips) >= max_clips:
             break
@@ -105,31 +105,33 @@ def fetch_claim_free_clips(
                     break
                 manifest_url = str(item.get("href", ""))
                 meta = (item.get("data") or [{}])[0]
-                title = str(meta.get("title") or "NASA Public Domain Clip")[:80]
+                if re.search(r"copyright|©|all rights reserved|licensed by", str(meta.get("description", "")), re.I):
+                    continue
+                title = str(meta.get("title") or "NASA Video")[:80]
                 align = score_clip_alignment(query, title)
                 if align < min_alignment or not manifest_url.endswith(".json"):
                     continue
                 assets = requests.get(manifest_url, headers=headers, timeout=6).json()
-                mp4_url = next(
-                    (u for u in assets if isinstance(u, str) and u.lower().endswith("~medium.mp4")),
-                    next((u for u in assets if isinstance(u, str) and u.lower().endswith(".mp4") and "~orig" not in u.lower()), ""),
-                )
+                mp4_url = next((u for suffix in ("~large.mp4", "~orig.mp4", "~medium.mp4")
+                                for u in assets if isinstance(u, str) and u.lower().endswith(suffix)), "")
                 if not mp4_url or mp4_url in seen_urls:
                     continue
                 seen_urls.add(mp4_url)
-                vr = requests.get(mp4_url, headers=headers, timeout=20, stream=True)
-                vr.raise_for_status()
                 target = out_dir / f"nasa_clip_{len(clips):02d}.mp4"
                 total_bytes = 0
-                with target.open("wb") as f:
-                    for chunk in vr.iter_content(chunk_size=131072):
-                        if chunk:
-                            total_bytes += len(chunk)
-                            if total_bytes > 25_000_000:
-                                break
-                            f.write(chunk)
-                if 50_000 < total_bytes <= 25_000_000:
-                    clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) — Public domain", alignment=align))
+                with requests.get(mp4_url, headers=headers, timeout=20, stream=True) as vr:
+                    vr.raise_for_status()
+                    if int(vr.headers.get("Content-Length") or 0) > 120_000_000:
+                        continue
+                    with target.open("wb") as f:
+                        for chunk in vr.iter_content(chunk_size=131072):
+                            if chunk:
+                                total_bytes += len(chunk)
+                                if total_bytes > 120_000_000:
+                                    break
+                                f.write(chunk)
+                if 50_000 < total_bytes <= 120_000_000:
+                    clips.append(ClaimFreeClip(path=target, title=title, credit=f"NASA Video ({title}) https://images.nasa.gov/details/{meta.get('nasa_id', '')}", alignment=align))
                 else:
                     target.unlink(missing_ok=True)
         except Exception:
@@ -167,6 +169,8 @@ def fetch_claim_free_clips(
                 ext = info.get("extmetadata", {})
                 lic = str(ext.get("LicenseShortName", {}).get("value", ""))
                 if not re.fullmatch(r"Public domain|CC0|CC BY [234]\.\d", lic):
+                    continue
+                if not full_hd(int(info.get("width", 0)), int(info.get("height", 0))):
                     continue
                 url = str(info.get("url", ""))
                 size_bytes = int(info.get("size", 0))
@@ -367,7 +371,7 @@ class ClipFarmGenerator:
                 prompt = f"""Write a punchy, hilarious 45-second multi-character comedy skit inspired by fast conversational Indian/global relatable humor (original cast: ROHAN overconfident dreamer, MISHRA deadpan uncle, NOVA overly literal AI).
 Theme: {theme_label}
 Visual backdrop search words (keep clip_query strictly aligned to what appears in the skit): {clip_query}
-Retention & Growth: Open immediately on a relatable punchline/contradiction, build rapid comedic escalation, and end with NOVA or ROHAN dropping one witty, tasteful Like & Subscribe line.
+Retention & Growth: Open immediately on a relatable punchline/contradiction, build rapid comedic escalation, and end on a short callback to the opening joke. Omit channel plugs.
 Strict safety: Zero profanity, zero real politicians/celebrities, 100% original relatable comedy so there is zero copyright risk.
 Do NOT repeat or loosely copy any of these topics:
 {avoid}
@@ -389,7 +393,7 @@ Return JSON strictly matching schema."""
                 prompt = f"""Write a high-retention commentary script for a public-domain video clip compilation ({'16:9 long-form' if is_long else '9:16 short'}).
 Theme: {theme_label} | Tone: {tone}
 Visual clip query (keep clip_query literal and aligned to actual public-domain footage): {clip_query}
-Word count: {word_range}. Open in sentence 1 with an irresistible visual mystery hook, build curiosity mid-video, and finish with one calm, tasteful Like & Subscribe line. Zero textbook stiffness, zero controversy.
+Word count: {word_range}. Open in sentence 1 with an irresistible visual mystery hook, build curiosity mid-video, and resolve the opening mystery in the final line. Speak conversationally, with no channel plugs or stage directions. Zero textbook stiffness, zero controversy.
 Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
@@ -464,16 +468,16 @@ def assemble_kinetic_clip_video(
     # Pre-render aspect framing guard: validate clip resolution & choose ambient_fit when AR diverges
     valid_plans: list[tuple[ClaimFreeClip, str]] = []
     for clip in clips:
-        src_w, src_h = probe_media_dimensions(clip.path, ffmpeg)
-        if src_w <= 0 or src_h <= 0:
-            continue
         try:
+            src_w, src_h = probe_media_dimensions(clip.path, ffmpeg)
+            if not full_hd(src_w, src_h):
+                continue
             plan = compute_framing_plan(src_w, src_h, w, h)
             valid_plans.append((clip, plan.ffmpeg_vf))
-        except ValueError:
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired):
             continue
-    if not valid_plans:
-        raise RuntimeError("No clips passed aspect/resolution framing guardrail")
+    if not valid_plans or (total_dur > 12 and len(valid_plans) < 2):
+        raise RuntimeError("Too few distinct Full HD clips for this narration")
 
     seg_len = 3.5
     num_segs = max(1, int((total_dur + seg_len - 0.1) // seg_len))
@@ -489,7 +493,7 @@ def assemble_kinetic_clip_video(
                 "-i", str(src.path),
                 "-an", "-t", f"{seg_len:.2f}",
                 "-vf", vf_filter,
-                "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-threads", "4", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p",
                 str(seg_out),
             ],
             check=True,
@@ -503,7 +507,7 @@ def assemble_kinetic_clip_video(
 
     badge_png = build_subscribe_overlay_png(w, h, "#38bdf8", root / "subscribe_badge.png")
     cta_start = max(0.0, total_dur - 3.6)
-    audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
+    audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.16)
     sub_style = "FontName=Segoe UI,Bold=1,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=72"
     subprocess.run(
         [
@@ -525,7 +529,7 @@ def assemble_kinetic_clip_video(
         check=True,
         **hidden_subprocess_kwargs(),
     )
-    audit_rendered_video(output, w, h, ffmpeg, min_duration_sec=min(3.0, total_dur * 0.7))
+    audit_rendered_video(output, w, h, ffmpeg, min_duration_sec=total_dur - 0.25)
     return output
 
 
@@ -534,7 +538,6 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     is_long = package.get("format") == "16:9"
     w, h = (1920, 1080) if is_long else (1080, 1920)
-    ensure_tasteful_subscribe_cta(package, is_long=is_long)
     validate_pre_render_package(package, w, h)
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -555,13 +558,13 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
                 full_text=str(package["narration"]),
                 root=root,
                 ffmpeg=ffmpeg,
-                voice="en-US-AndrewMultilingualNeural",
-                rate="+1%",
+                voice="en-US-AvaMultilingualNeural",
+                rate="-4%",
                 fps=30,
                 words_per_beat=4,
             )
 
-        bgm_wav = prepare_background_music(max(total_dur + 1.0, 2.0), str(package.get("genre", "comedy")), root, ffmpeg, settings.base_dir)
+        bgm_wav = prepare_background_music(max(total_dur, 2.0), str(package.get("genre", "comedy")), root, ffmpeg, settings.base_dir)
         if clips:
             try:
                 assemble_kinetic_clip_video(
@@ -596,4 +599,4 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
             }
             return render_longform(fallback_pkg, output, settings)
         from src.preview import render
-        return render(package, output)
+        return render(package, output, prepared_audio=(voice_wav, timed_beats, total_dur, bgm_wav))

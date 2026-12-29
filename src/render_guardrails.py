@@ -62,6 +62,11 @@ def score_clip_alignment(query_or_topic: str, candidate_title: str, genre: str =
     return round(min(1.0, overlap / max(1.0, min(3.0, len(q_words) * 0.6))), 3)
 
 
+def full_hd(w: int, h: int) -> bool:
+    """Accept Full HD or above in either orientation before any resizing."""
+    return min(w, h) >= 1080 and max(w, h) >= 1920
+
+
 def compute_framing_plan(
     src_w: int,
     src_h: int,
@@ -168,14 +173,14 @@ def ensure_tasteful_subscribe_cta(package: dict[str, Any], *, is_long: bool = Fa
 
 
 def validate_pre_render_package(package: dict[str, Any], dst_w: int, dst_h: int) -> None:
-    """Enforce script completeness, tasteful CTA, and aspect targets before spawning renders."""
+    """Enforce script completeness and Full HD targets before spawning renders."""
     narration = " ".join(str(package.get("narration") or "").split())
     if len(narration.split()) < 10:
         raise ValueError("Pre-render guardrail blocked render: narration too short")
     title = str(package.get("title") or "").strip()
     if not title:
         raise ValueError("Pre-render guardrail blocked render: missing title")
-    if dst_w < 480 or dst_h < 480:
+    if not full_hd(dst_w, dst_h):
         raise ValueError(f"Pre-render guardrail blocked invalid target dimensions {dst_w}x{dst_h}")
 
 
@@ -192,7 +197,7 @@ def audit_rendered_video(
         raise RuntimeError(f"Rendered video missing or empty: {video_path}")
 
     res = subprocess.run(
-        [ffmpeg_bin, "-i", str(video_path), "-af", "volumedetect", "-f", "null", "-"],
+        [ffmpeg_bin, "-i", str(video_path), "-vn", "-af", "volumedetect", "-f", "null", "-"],
         capture_output=True,
         text=True,
         timeout=45,

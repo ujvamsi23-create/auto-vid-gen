@@ -19,6 +19,7 @@ bitsandbytes>=0.45.0
 sentencepiece>=0.2.0
 protobuf>=5.29.0
 Pillow>=11.0.0
+opencv-python-headless>=4.10.0
 
 # Publishing APIs
 google-api-python-client>=2.160.0

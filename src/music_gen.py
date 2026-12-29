@@ -66,16 +66,14 @@ PROGRESSIONS: dict[str, tuple[float, list[tuple[float, ...]]]] = {
 def build_voice_bgm_filter(voice_input_idx: int = 1, bgm_input_idx: int = 2, bgm_volume: float = 0.085) -> str:
     """Return a clean stereo broadcast mix filter: warm centered voice + wide ducked studio BGM."""
     return (
-        f"[{voice_input_idx}:a]aresample=48000,highpass=f=85,"
-        "equalizer=f=220:width_type=o:width=1.1:g=1.4,"
-        "equalizer=f=3100:width_type=o:width=1.2:g=2.0,"
-        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=160,"
+        f"[{voice_input_idx}:a]aresample=48000,highpass=f=68,"
+        "loudnorm=I=-17:TP=-2:LRA=9,aresample=48000,"
         "pan=stereo|c0=c0|c1=c0,asplit=2[voice][voice_sc];"
         f"[{bgm_input_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
-        f"lowpass=f=4800,volume={bgm_volume:.3f}[bgm_raw];"
-        "[bgm_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=3.5:attack=40:release=340[bgm_ducked];"
+        f"highpass=f=45,volume={bgm_volume:.3f}[bgm_raw];"
+        "[bgm_raw][voice_sc]sidechaincompress=threshold=0.068:ratio=2:attack=35:release=510[bgm_ducked];"
         "[voice][bgm_ducked]amix=inputs=2:duration=first:normalize=0,"
-        "loudnorm=I=-15:TP=-1.5:LRA=11[aout]"
+        "loudnorm=I=-15:TP=-1.5:LRA=9,aresample=48000[aout]"
     )
 
 
@@ -193,13 +191,14 @@ def prepare_background_music(
     ffmpeg: str,
     base_dir: Path | None = None,
 ) -> Path:
-    """Use a custom track from assets/bgm if available, otherwise generate warm studio music."""
+    """Prefer an explicit track, then a recorded score. Never synthesize an emergency bed."""
     out_wav = root / "bgm.wav"
     bgm_override = os.getenv("BGM_PATH", "").strip()
     candidates: list[Path] = []
     if bgm_override and Path(bgm_override).is_file():
         candidates.append(Path(bgm_override))
-    if base_dir is not None:
+    if not candidates:
+        base_dir = base_dir or Path(__file__).resolve().parents[1]
         bgm_dir = base_dir / "assets" / "bgm"
         if bgm_dir.is_dir():
             candidates.extend(
@@ -222,7 +221,7 @@ def prepare_background_music(
                 "-t",
                 f"{duration_sec:.2f}",
                 "-af",
-                f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_start:.2f}:d=2.2",
+                f"loudnorm=I=-18:TP=-2:LRA=8,afade=t=in:st=0:d=0.3,afade=t=out:st={fade_start:.2f}:d=2.2",
                 "-ar",
                 "48000",
                 "-ac",
@@ -236,4 +235,4 @@ def prepare_background_music(
         )
         return out_wav
 
-    return generate_ambient_music(duration_sec=duration_sec, genre=genre, out_wav=out_wav)
+    raise FileNotFoundError("Set BGM_PATH or install a licensed score in assets/bgm")

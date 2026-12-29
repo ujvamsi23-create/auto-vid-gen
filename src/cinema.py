@@ -7,7 +7,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse, quote
 
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
+
+from src.photography import nasa_photos, save_hd_photo
+from src.render_guardrails import full_hd
 
 log = logging.getLogger(__name__)
 BASE = Path(__file__).parent
@@ -34,7 +37,7 @@ def archive(package, root):
         names = ["File:Over conakry (3326330162).jpg", "File:Grande Mosquée Fayçal de Conakry 2.jpg"]
     if not names:
         return [], coord
-    files = pages(titles='|'.join(names[:24]),prop='imageinfo',iiprop='size|url|extmetadata',iiurlwidth=1920)
+    files = pages(titles='|'.join(names[:24]),prop='imageinfo',iiprop='size|url|extmetadata',iiurlwidth=3200)
     result = []
     start = time.monotonic()
     for f in files:
@@ -45,9 +48,9 @@ def archive(package, root):
         license_name = meta.get('LicenseShortName',{}).get('value','')
         if not re.fullmatch(r'Public domain|CC0|CC BY [234]\.\d',license_name):
             continue
-        if info.get('width',0)<800 or info['width']<info['height']*.9:
+        if not full_hd(info.get('width',0), info.get('height',0)) or info['width']<info['height']*.9:
             continue
-        url = info.get('thumburl','')
+        url = info.get('thumburl') or info.get('url','')
         if urlparse(url).hostname not in ('upload.wikimedia.org','thumb.wikimedia.org'):
             continue
         author = ' '.join(html.unescape(re.sub('<[^>]+>','',meta.get('Artist',{}).get('value',''))).split())
@@ -58,76 +61,33 @@ def archive(package, root):
             credit += ' https://creativecommons.org/licenses/by/'+license_name.split()[-1]+'/'
         if sum(len(item[2]) for item in result)+len(credit)>2200:
             continue
-        try:
-            r = requests.get(url,headers=HEADERS,timeout=5)
-            r.raise_for_status()
-            if len(r.content)>12_000_000:
-                continue
-            from io import BytesIO
-            with Image.open(BytesIO(r.content)) as im:
-                path = root/f'archive{len(result)}.jpg'
-                ImageOps.exif_transpose(im).convert('RGB').save(path,quality=95)
+        path = root/f'archive{len(result)}.jpg'
+        if save_hd_photo(url, path):
             if "2008 guinean coup" in page.get("title","").lower():
                 credit = "Conakry location view (illustrative) — " + credit
             result.append((path,f['title'],credit))
-        except (OSError,ValueError,requests.RequestException):
-            continue
     return result, coord
 
 
 def title_card(name):
-    im = Image.new('RGBA',(1280,720))
+    im = Image.new('RGBA',(1920,1080))
     d = ImageDraw.Draw(im)
     text = ' '.join(name.split()[:8])
-    for size in (48,42,36,30,24):
+    for size in (72,63,54,45,36):
         font = ImageFont.truetype('C:/Windows/Fonts/segoeuib.ttf',size)
-        if d.textlength(text,font=font)<1100:
+        if d.textlength(text,font=font)<1650:
             break
-    for y in range(430,720):
-        d.line((0,y,1280,y),fill=(0,5,16,int((y-430)*.67)))
-    d.rectangle((70,574,132,578),fill='#ecc582')
-    d.text((70,592),text,font=font,fill='white',anchor='lt',stroke_width=1,stroke_fill='#151718')
+    for y in range(645,1080):
+        d.line((0,y,1920,y),fill=(0,5,16,int((y-645)*.45)))
+    d.rectangle((105,861,198,867),fill='#ecc582')
+    d.text((105,888),text,font=font,fill='white',anchor='lt',stroke_width=1,stroke_fill='#151718')
     return im
 
 
 def supplement_cinema_media(package, root, photos):
-    """Add license-verified NASA or Wikimedia landscape photography when article archives are sparse."""
-    if len(photos) >= 5:
-        return photos
-    enriched = list(photos)
-    topic_q = " ".join(str(package.get("topic") or package.get("title") or "").split()[:6])
-    if not topic_q:
-        return enriched
-    try:
-        nasa = requests.get(
-            "https://images-api.nasa.gov/search",
-            params={"q": topic_q, "media_type": "image"},
-            headers=HEADERS,
-            timeout=6,
-        )
-        nasa.raise_for_status()
-        for item in nasa.json().get("collection", {}).get("items", [])[:6]:
-            if len(enriched) >= 6:
-                break
-            data_meta = (item.get("data") or [{}])[0]
-            title = str(data_meta.get("title") or "NASA Public Domain")
-            for link in item.get("links", []):
-                href = str(link.get("href", ""))
-                if not href.lower().endswith((".jpg", ".jpeg")):
-                    continue
-                img_r = requests.get(href, headers=HEADERS, timeout=6)
-                img_r.raise_for_status()
-                from io import BytesIO
-                with Image.open(BytesIO(img_r.content)) as im:
-                    if im.width < 800 or im.width < im.height * 0.9:
-                        continue
-                    path = root / f"nasa_{len(enriched)}.jpg"
-                    ImageOps.exif_transpose(im).convert("RGB").save(path, quality=94)
-                enriched.append((path, f"File:{title}", f"NASA Image Library ({title}) — Public domain"))
-                break
-    except Exception:
-        pass
-    return enriched
+    subject = package.get("subject") or package.get("topic") or package.get("title") or ""
+    q = " ".join(str(subject).split()[:6])
+    return photos + nasa_photos(q, root, 6 - len(photos))
 
 
 def shots(package,starts,total,photos,fps):

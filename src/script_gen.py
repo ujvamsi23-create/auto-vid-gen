@@ -146,6 +146,19 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return json.loads(cleaned)
 
 
+def _validate_lunar_claims(package: dict[str, Any]) -> None:
+    """Reject recurring impact and phase misconceptions before they reach speech."""
+    text = " ".join(package[k] for k in ("topic", "title", "description", "narration")).lower()
+    if not re.search(r"\b(?:moon|lunar)\b", text):
+        return
+    if "crater" in text and re.search(
+        r"\bgentl[ey]\b|\b(?:forever|eternally|never fade|untouched by time)\b", text
+    ):
+        raise ValueError("Lunar impacts are energetic. Craters slowly change and newer impacts can erase them.")
+    if re.search(r"(?:phases?.{0,30}(?:caused by|due to).{0,12}earth.s shadow|earth.s shadow (?:makes|causes) .{0,15}phases?)", text):
+        raise ValueError("Ordinary lunar phases depend on how much of the sunlit side we see.")
+
+
 def _validate_starlight_claims(package: dict[str, Any]) -> None:
     """Catch common light-travel mixups in factual Shorts before reserving a topic."""
     text = " ".join(package[key] for key in ("topic", "title", "description", "narration"))
@@ -240,7 +253,7 @@ class ScriptGenerator:
         if compact:
             return {
                 "type": "object",
-                "required": ["topic", "title", "description", "hashtags", "narration"],
+                "required": ["topic", "title", "description", "hashtags", "subject", "narration"],
                 "properties": {
                     "topic": {"type": "string"},
                     "title": {"type": "string"},
@@ -259,7 +272,11 @@ class ScriptGenerator:
                         "type": "string",
                         "enum": ["slow_orbit", "dolly_push", "flyover"],
                     },
-                    "narration": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "narration": {
+                        "type": "array", "minItems": 8, "maxItems": 9,
+                        "items": {"type": "string"},
+                    },
                 },
             }
         count = self.settings.scene_count
@@ -321,7 +338,7 @@ class ScriptGenerator:
             "options": {
                 "temperature": 0.6,
                 "num_ctx": 3072,
-                "num_predict": 480 if compact else 920,
+                "num_predict": 680 if compact else 920,
             },
         }
         if self.settings.ollama_model.lower().startswith("qwen3"):
@@ -365,14 +382,25 @@ class ScriptGenerator:
         per_scene = round(seconds / self.settings.scene_count, 2)
         active_niche = genre_label or self.settings.niche
         style_note = f"\nStorytelling Direction: {genre_direction}" if genre_direction else ""
+        if "cosmos" in active_niche.lower():
+            style_note += (
+                "\nIf discussing lunar craters, fast impacts excavate rock. No rain or wind erodes "
+                "the rims, but later impacts slowly change them. The broad dark plains are basalt. "
+                "For phases, explain the visible sunlit portion."
+            )
         if compact:
             return f"""Genre: {active_niche} ({self.settings.language}){style_note}
-Duration: {seconds}s (~{max(65, int(1.5*seconds))}-{int(2.2*seconds)} spoken words, 5-7 punchy sentences).
-Retention structure:
+Duration: {seconds}s (~{max(65, int(1.5*seconds))}-{int(2.2*seconds)} spoken words, 8 or 9 sentences).
+Write each sentence as a separate array item. Speak to one curious friend. Use contractions.
+Vary the rhythm, averaging 12 to 15 words after the hook. Use one concrete example throughout.
+Each line must add something new. No headings, numbered lists, or directions for the narrator.
+Choose a specific 1 to 3 word subject for a photo search, directly named in the story.
+Story structure:
 1. Open with a concrete observation in eight words or fewer. Skip greetings, generic setup and "Imagine".
 2. Give one clear explanation by sentence three. Use a familiar comparison and one surprising detail.
-3. Resolve the opening question. End on a specific prediction the viewer can try. No generic subscription request.
+3. Resolve the opening question. End with a detail that changes what the opening meant. No generic subscription request.
 Do not invent discoveries, dates, quotations or sources. Clearly identify fictional premises as fiction.
+Use established observations. Never add an unverified number, promise, or absolute claim for drama.
 Never promise footage, audio samples, tests or objects the renderer cannot show. No spoken production notes.
 Title: name the phenomenon and the puzzle in under 55 characters. Deliver the answer in the narration.
 Choose your own visual_scene (orbital_cosmos, kinetic_monolith, ocean_horizon, neural_lattice, terrain_grid) and camera_motion (slow_orbit, dolly_push, flyover) that best fits your story.
@@ -388,7 +416,8 @@ Return strict JSON:
   "hashtags": ["#shorts", "#storytelling"],
   "visual_scene": "orbital_cosmos",
   "camera_motion": "slow_orbit",
-  "narration": "vivid original spoken script"
+  "subject": "photograph subject",
+  "narration": ["opening observation", "context", "explanation", "example", "detail", "comparison", "consequence", "payoff"]
 }}"""
         return f"""Create an original short-form video package engineered for high retention and watch-time completion.
 Genre / Niche: {active_niche}
@@ -423,6 +452,20 @@ Return strict JSON with this exact structure:
         """Normalize minor 4B-LLM formatting drift before strict validation."""
         if not isinstance(package, dict):
             return
+        lines = package.get("narration")
+        if isinstance(lines, list):
+            sentences = []
+            seen = set()
+            for line in lines:
+                if not isinstance(line, str) or not normalize_topic(line):
+                    raise ValueError("Write complete spoken sentences")
+                line = " ".join(line.split())
+                key = normalize_topic(line)
+                if key in seen or re.search(r"\[|\]|^(?:scene|narrator|hook|voiceover|payoff)\s*:", line.replace("[EXAMPLE]", ""), re.I):
+                    raise ValueError("Remove repeated sentences, labels and production directions")
+                seen.add(key)
+                sentences.append(line if line.endswith((".", "?", "!")) else line + ".")
+            package["narration"] = " ".join(sentences)
         tags = package.get("hashtags")
         if isinstance(tags, list):
             cleaned_tags: list[str] = []
@@ -550,6 +593,7 @@ Return strict JSON with this exact structure:
                     package["narration"] = package["narration"].replace("[EXAMPLE]", example)
                 _validate_package(package, self.settings.scene_count, self.settings.target_duration_sec)
                 if genre_key != "sci-fi":
+                    _validate_lunar_claims(package)
                     _validate_starlight_claims(package)
                 if technical:
                     if package["narration"].count(example) != 1:

@@ -33,7 +33,6 @@ from src.music_gen import build_voice_bgm_filter, prepare_background_music
 from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
-    ensure_tasteful_subscribe_cta,
     validate_pre_render_package,
 )
 from src.studio_gl import (
@@ -287,14 +286,13 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
     chapters = package.get("chapters") or []
     if not chapters:
         raise ValueError("Long-form package has no chapters.")
-    ensure_tasteful_subscribe_cta(package, is_long=True)
     validate_pre_render_package(package, WIDTH, HEIGHT)
     chapters = package.get("chapters") or []
 
     cinematic = os.getenv("LONGFORM_CINEMA", "1") != "0"
     voice = settings.longform_voice or "en-GB-RyanNeural"
     if cinematic:
-        voice = os.getenv("CINEMA_VOICE") or ("en-US-AndrewMultilingualNeural" if voice == "en-GB-RyanNeural" else voice)
+        voice = os.getenv("CINEMA_VOICE") or voice
     genre = str(package.get("genre", "geopolitics")).lower()
     bg, accent, secondary, dim, _ = DOC_THEMES.get(genre, DOC_THEMES["geopolitics"])
 
@@ -328,19 +326,11 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 root=ch_dir,
                 ffmpeg=ffmpeg,
                 voice=voice,
-                rate="+0%",
+                rate="-4%",
                 fps=FPS,
                 words_per_beat=5,
                 out_wav_name="chapter.wav",
             )
-            # A failed neural request otherwise silently substitutes the Windows desktop voice.
-            mp3 = ch_dir / "chapter.wav.mp3"
-            if cinematic and (not mp3.is_file() or mp3.stat().st_size <= 512):
-                logging.getLogger("auto_vid_gen").warning("Retrying neural speech for chapter %d", ch_idx + 1)
-                ch_wav, ch_beats, ch_dur = synthesize_continuous_speech(
-                    full_text=str(ch["narration"]).strip(), root=ch_dir, ffmpeg=ffmpeg,
-                    voice=voice, rate="+0%", fps=FPS, words_per_beat=5, out_wav_name="chapter.wav",
-                )
             chapter_wavs.append(ch_wav)
             chapter_start_frames[ch_idx] = running_frames
             ch_beats = _align_chapter(ch_beats, running_sec, ch_dur, running_frames)
@@ -367,14 +357,14 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
 
         total_frames = max(1, running_frames)
         bgm_wav = prepare_background_music(
-            duration_sec=max(total_frames / float(FPS) + 1.0, 2.0),
+            duration_sec=max(total_frames / float(FPS), 2.0),
             genre=genre,
             root=root,
             ffmpeg=ffmpeg,
             base_dir=Path(__file__).resolve().parent.parent,
         )
         backdrop = create_gradient_backdrop(WIDTH, HEIGHT, bg, accent, secondary)
-        audio_filter = build_voice_bgm_filter(voice_input_idx=0, bgm_input_idx=1, bgm_volume=0.075)
+        audio_filter = build_voice_bgm_filter(voice_input_idx=0, bgm_input_idx=1, bgm_volume=0.145)
 
         # Finish the mix before opening the video pipe. The voice determines the
         # mix duration and the timed beats determine the exact video duration.
@@ -416,7 +406,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
             "-preset",
             "veryfast",
             "-crf",
-            "20",
+            "17",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -512,6 +502,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 def film():
                     yield from cinema_frames(package, chapter_start_frames, total_frames, root, WIDTH, HEIGHT, FPS)
                 _encode_video(cmd, root, film, total_frames).replace(output)
+                audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=running_sec - 0.5)
                 return output
             except Exception:
                 logging.getLogger("auto_vid_gen").exception("Cinema unavailable, retaining audio for standard render")
@@ -526,7 +517,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 cam_motion = str(package.get("camera_motion") or "flyover").strip().lower()
                 if cam_motion not in CAMERA_MOTIONS:
                     cam_motion = "flyover"
-                pulse = compute_speech_pulse(voice_wav, FPS, total_frames)
+                pulse = compute_speech_pulse(combined_wav, FPS, total_frames)
                 cand_iter = render_studio_frames(
                     width=WIDTH,
                     height=HEIGHT,
@@ -545,11 +536,12 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                         yield first_gl
                         yield from cand_iter
                     _encode_video(cmd, root, gl_film, total_frames).replace(output)
+                    audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=running_sec - 0.5)
                     return output
             except Exception:
                 logging.getLogger("auto_vid_gen").exception("Studio GL unavailable for longform, using standard frames")
                 for attempt in range(2):
                     (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
         _encode_video(cmd, root, frames, total_frames).replace(output)
-    audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=2.0)
+    audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=running_sec - 0.5)
     return output

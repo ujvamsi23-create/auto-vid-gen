@@ -1,5 +1,6 @@
 """Windows vertical video renderer with gapless continuous neural TTS, ambient bed, and changing visuals."""
 import json
+import logging
 import math
 import os
 import re
@@ -26,7 +27,6 @@ from src.music_gen import build_voice_bgm_filter, prepare_background_music
 from src.process_utils import hidden_subprocess_kwargs
 from src.render_guardrails import (
     audit_rendered_video,
-    ensure_tasteful_subscribe_cta,
     validate_pre_render_package,
 )
 from src.studio_gl import (
@@ -63,13 +63,13 @@ THEMES = {
 }
 
 VOICE_BY_GENRE = {
-    "sci-fi": ("en-US-AndrewMultilingualNeural", "+1%"),
-    "mystery": ("en-US-BrianMultilingualNeural", "+0%"),
-    "history": ("en-GB-RyanNeural", "+1%"),
-    "cosmos": ("en-US-AvaMultilingualNeural", "+1%"),
-    "future-tech": ("en-US-EmmaMultilingualNeural", "+2%"),
-    "psychology": ("en-US-ChristopherNeural", "+1%"),
-    "explainer": ("en-US-AndrewMultilingualNeural", "+1%"),
+    "sci-fi": ("en-US-AvaMultilingualNeural", "-4%"),
+    "mystery": ("en-US-BrianMultilingualNeural", "-4%"),
+    "history": ("en-GB-RyanNeural", "-4%"),
+    "cosmos": ("en-US-AvaMultilingualNeural", "-4%"),
+    "future-tech": ("en-US-EmmaMultilingualNeural", "-3%"),
+    "psychology": ("en-US-ChristopherNeural", "-4%"),
+    "explainer": ("en-US-AvaMultilingualNeural", "-4%"),
 }
 
 
@@ -81,7 +81,7 @@ def _theme_for_story(story: dict) -> tuple[str, str, str, str, str]:
 def _voice_for_genre(genre: str) -> tuple[str, str]:
     override = os.getenv("EDGE_VOICE", "auto").strip()
     if override and override.lower() != "auto":
-        return override, "+3%"
+        return override, "-3%"
     return VOICE_BY_GENRE.get(genre.strip().lower(), VOICE_BY_GENRE["explainer"])
 
 
@@ -334,7 +334,7 @@ def draw_example(d, text, progress):
     return True
 
 
-def render(story, output):
+def render(story, output, *, prepared_audio=None):
     """Render a full-bleed 30 FPS vertical MP4 with continuous motion, sidechain BGM, and compact captions."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     example = story == SAMPLE
@@ -346,7 +346,6 @@ def render(story, output):
     if not full_narration:
         raise ValueError("Missing narration")
     if not is_worked:
-        ensure_tasteful_subscribe_cta(story, is_long=False)
         validate_pre_render_package(story, 1080, 1920)
         full_narration = str(story.get("narration", "")).strip()
 
@@ -354,30 +353,38 @@ def render(story, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
-        voice, rate = _voice_for_genre(genre)
-        voice_wav, timed_beats, total_dur = synthesize_continuous_speech(
-            full_text=full_narration,
-            root=root,
-            ffmpeg=ffmpeg,
-            voice=voice,
-            rate=rate,
-            fps=FPS,
-            words_per_beat=4,
-        )
-        bgm_wav = prepare_background_music(
-            duration_sec=max(total_dur + 1.0, 2.0),
-            genre=genre,
-            root=root,
-            ffmpeg=ffmpeg,
-            base_dir=Path(__file__).resolve().parent.parent,
-        )
+        if prepared_audio is not None:
+            voice_wav, timed_beats, total_dur, bgm_wav = prepared_audio
+        else:
+            voice, rate = _voice_for_genre(genre)
+            voice_wav, timed_beats, total_dur = synthesize_continuous_speech(
+                full_text=full_narration,
+                root=root,
+                ffmpeg=ffmpeg,
+                voice=voice,
+                rate=rate,
+                fps=FPS,
+                words_per_beat=4,
+            )
+            bgm_wav = prepare_background_music(
+                duration_sec=max(total_dur, 2.0),
+                genre=genre,
+                root=root,
+                ffmpeg=ffmpeg,
+                base_dir=Path(__file__).resolve().parent.parent,
+            )
+
+        if not is_worked:
+            from src.film import try_photo_story
+            if try_photo_story(story, root, timed_beats, voice_wav, bgm_wav, total_dur, output):
+                return output
 
         # For regular Shorts (non-diagram), prefer real claim-free NASA/Wikimedia video clips when enabled!
-        if not is_worked and os.getenv("ENABLE_CLIP_FARM", "true").strip().lower() not in {"0", "false", "no", "off"}:
+        if not is_worked and prepared_audio is None and os.getenv("ENABLE_CLIP_FARM", "true").strip().lower() not in {"0", "false", "no", "off"}:
             from src.clip_farmer import assemble_kinetic_clip_video, fetch_claim_free_clips
 
             clips = fetch_claim_free_clips(
-                f"{story.get('topic', '')} {story.get('title', '')}",
+                story.get("subject") or f"{story.get('topic', '')} {story.get('title', '')}",
                 root / "clips",
                 max_clips=4,
             )
@@ -398,8 +405,8 @@ def render(story, output):
                     if credits and isinstance(story, dict) and "Claim-free video sources:" not in str(story.get("description", "")):
                         story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
                     return output
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    logging.getLogger("auto_vid_gen").warning("Clip assembly unavailable (%s)", type(exc).__name__)
 
         # Prefer OpenGL 3D PBR raymarched visuals when enabled for regular Shorts
         total_frames = max(1, sum(b.frame_count for b in timed_beats))
@@ -437,7 +444,7 @@ def render(story, output):
             queries = [
                 str(story.get("topic", "")),
                 str(story.get("title", "")),
-                f"{genre} astronomy cosmos" if genre in {"sci-fi", "cosmos"} else f"{genre} architecture engineering",
+                str(story.get("subject", "")),
             ]
             img_paths = fetch_public_visuals(queries, root / "media", target_width=1080, target_height=1920, max_images=8)
             for p in img_paths:
@@ -445,7 +452,7 @@ def render(story, output):
                     stage_images.append(im.copy())
 
         backdrop = create_gradient_backdrop(1080, 1920, bg, accent, secondary)
-        audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.085)
+        audio_filter = build_voice_bgm_filter(voice_input_idx=1, bgm_input_idx=2, bgm_volume=0.16)
 
         cmd = [
             ffmpeg,
@@ -605,7 +612,7 @@ def render(story, output):
             if proc.wait():
                 raise RuntimeError("FFmpeg failed")
         (root / "preview.mp4").replace(output)
-    audit_rendered_video(output, 1080, 1920, ffmpeg, min_duration_sec=1.5)
+    audit_rendered_video(output, 1080, 1920, ffmpeg, min_duration_sec=total_dur - 0.25)
     return output
 
 

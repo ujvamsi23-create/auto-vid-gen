@@ -101,8 +101,9 @@ class VisualGenerator:
                 self.logger.info("Rendering keyframe %d/%d -> %s", idx + 1, len(scenes), out_path.name)
                 result = pipe(
                     prompt=prompt,
-                    width=self.settings.image_width,
-                    height=self.settings.image_height,
+                    # Round up to model block boundaries so 1080 never becomes 1072.
+                    width=(self.settings.image_width + 15) // 16 * 16,
+                    height=(self.settings.image_height + 15) // 16 * 16,
                     num_inference_steps=self.settings.image_steps,
                     guidance_scale=0.0,
                     generator=generator,
@@ -156,6 +157,8 @@ class VisualGenerator:
                 self.logger.info("Generating video clip %d/%d -> %s", idx + 1, len(scenes), out_path.name)
                 frames = pipe(
                     prompt=prompt,
+                    width=(self.settings.image_width + 15) // 16 * 16,
+                    height=(self.settings.image_height + 15) // 16 * 16,
                     num_videos_per_prompt=1,
                     num_inference_steps=25,
                     num_frames=49,

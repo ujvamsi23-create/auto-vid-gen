@@ -8,6 +8,8 @@ from pathlib import Path
 
 from src.config import Settings
 from src.process_utils import hidden_subprocess_kwargs
+from src.music_gen import build_voice_bgm_filter, prepare_background_music
+from src.render_guardrails import audit_rendered_video, full_hd, probe_media_dimensions
 from src.visual_gen import SceneAsset
 
 
@@ -47,6 +49,8 @@ class VideoEditor:
     def _build_scene_clip(self, asset: SceneAsset, target_duration: float, out_clip: Path, index: int) -> None:
         w = self.settings.output_width
         h = self.settings.output_height
+        if not full_hd(w, h) or not full_hd(*probe_media_dimensions(asset.path, "ffmpeg")):
+            raise ValueError("Full HD source and output required for every scene")
         fps = self.settings.video_fps
         frames = max(1, int(round(target_duration * fps)))
 
@@ -165,28 +169,34 @@ class VideoEditor:
         vf_subtitles = f"subtitles='{escaped_srt}':force_style='{subtitle_style}'"
 
         self.logger.info("Muxing audio, normalizing loudness, and burning captions -> %s", final_mp4)
+        score = prepare_background_music(audio_duration_sec, "documentary", work_dir, "ffmpeg", self.settings.base_dir)
         self._run_ffmpeg(
             [
                 "-i",
                 str(stitched_video),
                 "-i",
                 str(wav_path),
+                "-i",
+                str(score),
                 "-vf",
                 vf_subtitles,
-                "-af",
-                "loudnorm=I=-14:TP=-1.5:LRA=11",
+                "-filter_complex",
+                build_voice_bgm_filter(1, 2, 0.16),
+                "-map", "0:v",
+                "-map", "[aout]",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "medium",
                 "-crf",
-                "19",
+                "17",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
                 "aac",
                 "-b:a",
-                "192k",
+                "256k",
+                "-ar", "48000",
                 "-shortest",
                 "-movflags",
                 "+faststart",
@@ -194,6 +204,8 @@ class VideoEditor:
             ]
         )
 
+        audit_rendered_video(final_mp4, self.settings.output_width, self.settings.output_height,
+                             "ffmpeg", min_duration_sec=audio_duration_sec - 0.25)
         final_duration = self._probe_duration(final_mp4)
         self.logger.info("Final render verified: %s (%.2fs, %.2f MB)", final_mp4, final_duration, final_mp4.stat().st_size / (1024 * 1024))
         return final_mp4

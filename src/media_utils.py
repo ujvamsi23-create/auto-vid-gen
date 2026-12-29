@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import re
 import subprocess
@@ -17,21 +16,11 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 import numpy as np
 
 from src.process_utils import hidden_subprocess_kwargs
-from src.render_guardrails import compute_framing_plan, score_clip_alignment
+from src.render_guardrails import compute_framing_plan
+from src.photography import commons_photos
 
 
 USER_AGENT = "ParallaxPulseMediaBot/1.0 (+https://github.com/ujvamsi23-create/auto-vid-gen)"
-
-SPEECH_FALLBACK = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$v = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$v.Rate = 1
-$v.SetOutputToWaveFile((Join-Path $pwd "voice_raw.wav"))
-$v.Speak((Get-Content -Raw -Encoding UTF8 full_text.txt))
-$v.SetOutputToNull()
-$v.Dispose()
-"""
 
 
 @dataclass
@@ -127,88 +116,34 @@ def synthesize_continuous_speech(
     full_text = _polish_tts_text(full_text)
     wav_path = root / out_wav_name
     mp3_path = root / f"{out_wav_name}.mp3"
-    words: list[tuple[str, float, float]] = []
-
-    used_edge = False
-    last_exc: Exception | None = None
-    for edge_try in range(3):
+    # Retry the same performer so chapters and dialogue retain their voice.
+    # Never publish a desktop synthesizer or guess timings from character counts.
+    for attempt in range(3):
+        mp3_path.unlink(missing_ok=True)
         try:
-            words = asyncio.run(_edge_stream_with_boundaries(full_text, mp3_path, voice=voice, rate=rate))
-            if mp3_path.exists() and mp3_path.stat().st_size > 512:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(mp3_path),
-                        "-ar",
-                        "48000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(wav_path),
-                    ],
-                    check=True,
-                    **hidden_subprocess_kwargs(),
-                )
-                used_edge = True
-                break
+            words = asyncio.run(asyncio.wait_for(
+                _edge_stream_with_boundaries(full_text, mp3_path, voice=voice, rate=rate),
+                timeout=max(45, len(full_text.split()) * 0.7),
+            ))
+            if not words or not mp3_path.exists() or mp3_path.stat().st_size <= 512:
+                raise ValueError("Missing neural audio or word timings")
+            subprocess.run(
+                [ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-xerror",
+                 "-i", str(mp3_path), "-ar", "48000", "-ac", "1",
+                 "-c:a", "pcm_s16le", str(wav_path)],
+                check=True, timeout=90, **hidden_subprocess_kwargs(),
+            )
+            break
         except Exception as exc:
-            last_exc = exc
-            time.sleep(1.2 * (edge_try + 1))
-    if not used_edge and last_exc is not None:
-        print(f"Continuous edge-tts unavailable ({last_exc}); falling back to continuous Windows speech.")
-
-    if not used_edge:
-        (root / "full_text.txt").write_text(full_text, encoding="utf-8")
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", SPEECH_FALLBACK],
-            cwd=root,
-            check=True,
-            **hidden_subprocess_kwargs(),
-        )
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                str(root / "voice_raw.wav"),
-                "-ar",
-                "48000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_path),
-            ],
-            check=True,
-            **hidden_subprocess_kwargs(),
-        )
+            if attempt == 2:
+                raise RuntimeError(f"Neural narration unavailable for {voice}, render stopped") from exc
+            time.sleep(1.2 * (attempt + 1))
 
     with wave.open(str(wav_path), "rb") as w:
         total_duration = w.getnframes() / float(w.getframerate())
     total_frames = max(1, int(math.ceil(total_duration * fps)))
 
     raw_beats = _group_word_beats(words, total_duration=total_duration, words_per_beat=words_per_beat)
-    if not raw_beats:
-        # Proportional fallback when WordBoundary tokens are absent (e.g., offline SAPI5 fallback)
-        all_words = full_text.split()
-        chunks = [" ".join(all_words[i : i + words_per_beat]) for i in range(0, len(all_words), words_per_beat)] or [full_text]
-        total_chars = max(1, sum(len(c) for c in chunks))
-        cursor = 0.0
-        for ch in chunks:
-            dur = total_duration * (len(ch) / total_chars)
-            ch_words = ch.split() or [ch]
-            wd = dur / len(ch_words)
-            w_items = tuple((cw, cursor + wi * wd, cursor + (wi + 1) * wd) for wi, cw in enumerate(ch_words))
-            raw_beats.append((ch, cursor, cursor + dur, w_items))
-            cursor += dur
-
     # Allocate exact integer frames summing strictly to total_frames (zero drift!)
     timed_beats: list[TimedBeat] = []
     assigned_frames = 0
@@ -251,70 +186,14 @@ def fetch_public_visuals(
     target_height: int,
     max_images: int = 8,
 ) -> list[Path]:
-    """Fetch aligned public-domain/CC Wikimedia images and frame cleanly without cropping subjects."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": USER_AGENT}
-    seen_urls: set[str] = set()
-    saved: list[Path] = []
-    scale_w = int(target_width * 1.18)
-    scale_h = int(target_height * 1.18)
-
-    for query in queries:
-        if len(saved) >= max_images:
-            break
-        q = " ".join(str(query).split())[:80]
-        if not q:
-            continue
-        try:
-            resp = requests.get(
-                "https://en.wikipedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrsearch": q,
-                    "gsrlimit": 8,
-                    "prop": "pageimages",
-                    "piprop": "thumbnail",
-                    "pithumbsize": 1600,
-                    "format": "json",
-                },
-                headers=headers,
-                timeout=5,
-            )
-            resp.raise_for_status()
-            pages = list(resp.json().get("query", {}).get("pages", {}).values())
-            pages.sort(key=lambda pg: score_clip_alignment(q, str(pg.get("title", ""))), reverse=True)
-            for page in pages:
-                if len(saved) >= max_images:
-                    break
-                page_title = str(page.get("title", ""))
-                if score_clip_alignment(q, page_title) < 0.15 and len(saved) >= 2:
-                    continue
-                thumb = page.get("thumbnail", {})
-                img_url = str(thumb.get("source", ""))
-                if not img_url or img_url in seen_urls or img_url.lower().endswith(".svg"):
-                    continue
-                if int(thumb.get("width", 0)) < 480:
-                    continue
-                seen_urls.add(img_url)
-                try:
-                    img_resp = requests.get(img_url, headers=headers, timeout=6)
-                    img_resp.raise_for_status()
-                    raw_path = out_dir / f"raw_{len(saved):02d}.bin"
-                    raw_path.write_bytes(img_resp.content)
-                    with Image.open(raw_path) as im:
-                        rgb = im.convert("RGB")
-                        if rgb.width < 320 or rgb.height < 240:
-                            continue
-                        fitted = fit_visual_with_ambient_blur(rgb, scale_w, scale_h)
-                        clean_path = out_dir / f"stage_{len(saved):02d}.jpg"
-                        fitted.save(clean_path, format="JPEG", quality=90)
-                        saved.append(clean_path)
-                    raw_path.unlink(missing_ok=True)
-                except Exception:
-                    continue
-        except Exception:
-            continue
+    """Stage only native Full HD or larger, freely reusable photographs."""
+    saved = []
+    for path, _, _ in commons_photos(queries, out_dir, max_images):
+        with Image.open(path) as im:
+            fitted = fit_visual_with_ambient_blur(im, int(target_width*1.18), int(target_height*1.18))
+            stage = out_dir / f"stage_{len(saved):02d}.jpg"
+            fitted.save(stage, quality=95)
+            saved.append(stage)
     return saved
 
 

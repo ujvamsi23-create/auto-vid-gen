@@ -95,7 +95,7 @@ class Uploader:
             f"{chapters_block}"
             f"{source_block}"
             f"{cta_block}\n\n"
-            "Disclosure: Created with locally hosted AI script & neural voice synthesis grounded in public data.\n\n"
+            "This video includes AI-assisted production and synthetic narration.\n\n"
             f"{hashtags}"
         )
         tags = [str(t).lstrip("#") for t in package.get("hashtags", ["shorts"])]
