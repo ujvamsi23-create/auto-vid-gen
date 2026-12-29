@@ -12,7 +12,15 @@ The default instrumental is an original AI-generated acoustic score in `assets/b
 
 Run `python -m scripts.eclipse` for a local render of the eclipse Short using its own prepared narration and camera moves. It downloads the source images on first run. It does not upload or change the queue.
 
-The installed Windows scheduled task runs `pythonw -m scripts.continuous` in this checkout. Check readiness with `python -m scripts.continuous --check` and follow `logs/continuous.log`. The task generates in the background while the PC is awake, observes the queue cap, retries eligible pending uploads in order and respects the configured publication interval. Use only one scheduling method.
+Run `python -m scripts.moon` for the five-chapter documentary. This command only renders. Source photography downloads on demand. Both example scripts write their MP4 and chapter metadata under `output`.
+
+## Background production on Windows
+
+Run `.\scripts\register_continuous.ps1` once for a new installation, then `.\scripts\register_release.ps1` to install the independent release check and update recovery triggers. Run only the second script to repair an existing continuous installation. Both tasks run hidden in the signed-in user's session. They start on sign-in, unlock, wake and a two-minute recovery timer. Only one instance of each task can run. They do not wake a sleeping PC.
+
+A finished approved render submits immediately when the queue is clear and YouTube permits publication. The production channel uses zero additional spacing. `AutoVidGenRelease` checks pending releases independently of model or render work. The publisher serializes releases and preserves receipts. A policy hold, an unresolved submission or a channel upload cap must be resolved before the affected work can proceed. Unsuitable visuals are held under `EDITORIAL_REVIEW`. Retrying artwork never resubmits a video.
+
+Inspect `logs/continuous.log` for background work, `logs/pipeline.log` for each script and render, and `logs/release.log` for release attempts. `python -m scripts.continuous --check` prints current readiness. Use one scheduling method. Keep local credentials and databases out of version control.
 
 Run python main.py --daemon for one daily attempt at 08:00 local time while the process is running and the PC awake. Use one instance. Stop with Ctrl+C. Both platforms default off. Copy .env.example to .env for local credentials. YouTube defaults private. Change YOUTUBE_PRIVACY_STATUS to public only when ready. Instagram publishes immediately when enabled. If a receipt has no URL, reconcile it with the platform before retrying. Never commit tokens.
 

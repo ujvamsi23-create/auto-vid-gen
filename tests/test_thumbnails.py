@@ -10,7 +10,7 @@ from PIL import Image
 
 from src.config import Settings
 from src.db import HistoryDB
-from src.thumbnails import ThumbnailQueue, after_publish
+from src.thumbnails import ThumbnailQueue, after_publish, public_image
 
 
 class ArtworkTests(unittest.TestCase):
@@ -74,6 +74,23 @@ class ArtworkTests(unittest.TestCase):
         self.upload.assert_not_called()
         self.db.update_episode(self.run, status="FAILED")
         self.assertEqual(self.queue.jobs(), [])
+
+    def test_denial_still_stages_art_for_long_commentary(self):
+        self.publish()
+        self.db.update_episode(self.run, status="PUBLISHED", package=dict(
+            title="Canal", format="16:9", is_clip_farm=True, topic="Locks"))
+        (self.queue.root / "permission-denied.txt").write_text("denied")
+        with patch("src.thumbnails.generate_open_source_thumbnail") as generate:
+            after_publish(self.settings, self.run, Mock())
+            generate.assert_called_once()
+        self.upload.assert_not_called()
+
+    def test_backup_uses_the_unmodified_public_url(self):
+        # A cache-busting query can return 404 for a valid max-resolution image.
+        with patch("src.thumbnails.requests.get") as get:
+            get.return_value.content = self.image
+            public_image(self.video)
+            self.assertNotIn("params", get.call_args.kwargs)
 
     def test_bad_file_is_not_sent(self):
         self.publish()

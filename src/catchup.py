@@ -120,6 +120,15 @@ def retry_missed_uploads(runner) -> int:
     """Complete any pending/failed YouTube uploads whose MP4 still exists locally."""
     if runner.skip_upload or not runner.settings.enable_youtube_upload:
         return 0
+    try:
+        with acquire_pipeline_lock(getattr(runner.settings, "data_dir", runner.db.db_path.parent) / "release.lock", wait_sec=0):
+            return _release_pending(runner)
+    except TimeoutError:
+        runner.logger.info("Another publisher is active. Recheck next cycle.")
+        return 0
+
+
+def _release_pending(runner) -> int:
     if runner.db.is_halted() or runner.db.get_upload_cooldown_remaining() > 0:
         return 0
     completed = 0
@@ -132,6 +141,23 @@ def retry_missed_uploads(runner) -> int:
             runner.logger.info("Skipping missed-upload replay for %s: file missing on disk.", run_id)
             continue
         package = item["package"]
+        if item.get("status") == "QUEUED_UPLOAD":
+            from src.render_guardrails import editorial_issue
+            issue = editorial_issue(package)
+            if issue:
+                runner.db.update_episode(run_id, status="EDITORIAL_REVIEW", error_message=issue)
+                runner.logger.warning("Held %s for review (%s)", run_id, issue)
+                continue
+        # Older builds can leave scheduled drafts that have never passed the current review.
+        # Keep failed/partial submissions on their existing receipt reconciliation path.
+        if item.get("status") == "QUEUED_UPLOAD" and package.get("mode") == "clip_commentary":
+            from src.clip_farmer import validate_commentary
+            try:
+                validate_commentary(package, package.get("format") == "16:9")
+            except (ValueError, KeyError) as exc:
+                runner.db.update_episode(run_id, status="EDITORIAL_REVIEW", error_message=str(exc))
+                runner.logger.warning("Held queued commentary %s for review (%s)", run_id, exc)
+                continue
         runner.logger.info("Retrying missed upload for %s (%s)...", run_id, package.get("title", run_id))
         report = runner.uploader.publish_all(video_path, package)
         if report.quota_or_policy_halt:

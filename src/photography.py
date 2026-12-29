@@ -13,6 +13,20 @@ from src.render_guardrails import full_hd, score_clip_alignment
 HEADERS = {"User-Agent": "ParallaxPulseMediaBot/1.0 (+https://github.com/ujvamsi23-create/auto-vid-gen)"}
 
 
+def has_picture(image: Image.Image, *, vertical=False) -> bool:
+    """Reject blank or nearly flat plates in the area visible to the camera."""
+    preview = image.convert("L").resize((240, 240), Image.Resampling.BOX)
+    if vertical:
+        span = min(120, round(120 * (9/16) * image.height/image.width))
+        preview = preview.crop((120-span, 0, 120+span, 240))
+    low, high = preview.getextrema()
+    if high - low < 28:
+        return False
+    # A tiny logo or timestamp on a black leader does not make it a usable image.
+    histogram = preview.histogram()
+    return sum(histogram[low+16:]) > preview.width * preview.height * .01
+
+
 def save_hd_photo(url: str, path: Path, *, vertical: bool = False) -> bool:
     """Require native resolution, even if the provider returned a smaller derivative."""
     if urlparse(url).hostname not in {"images-assets.nasa.gov", "upload.wikimedia.org", "thumb.wikimedia.org"}:
@@ -30,6 +44,8 @@ def save_hd_photo(url: str, path: Path, *, vertical: bool = False) -> bool:
                 return False
             image = ImageOps.exif_transpose(im)
             if vertical and (image.height < 1920 or image.width > 1.9 * image.height):
+                return False
+            if not has_picture(image, vertical=vertical):
                 return False
             image.convert("RGB").save(path, quality=96, subsampling=0)
         return True

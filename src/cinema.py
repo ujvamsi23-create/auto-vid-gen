@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlparse, quote
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-from src.photography import nasa_photos, save_hd_photo
+from src.photography import commons_photos, nasa_photos, save_hd_photo
 from src.render_guardrails import full_hd
 
 log = logging.getLogger(__name__)
@@ -87,11 +87,15 @@ def title_card(name):
 def supplement_cinema_media(package, root, photos):
     subject = package.get("subject") or package.get("topic") or package.get("title") or ""
     q = " ".join(str(subject).split()[:6])
-    return photos + nasa_photos(q, root, 6 - len(photos))
+    selected = photos + nasa_photos(q, root, 8 - len(photos))
+    if len(selected) < 4 and q:
+        selected.extend(commons_photos([q], root, 6 - len(selected)))
+    return selected
 
 
 def shots(package,starts,total,photos,fps):
     used = {}
+    last_photo = None
     for i,ch in enumerate(package['chapters']):
         first = starts[i]
         end = starts.get(i+1,total)
@@ -101,12 +105,16 @@ def shots(package,starts,total,photos,fps):
         for j in range(count):
             a,b = [first+round((end-first)*k/count) for k in (j,j+1)]
             photo = None
-            if photos and (j or i) and (j%2 or (not ocean and j==2 and len(photos)>3)):
+            # Lead with relevant imagery. Keep geographic context for coastal stories.
+            use_photo = count == 1 or j % 2 == 1 or (not ocean and (j == 0 or len(photos) > 3))
+            if photos and use_photo:
                 def rank(item):
-                    terms = set(re.findall(r'[a-z]{5,}',item[1].lower()))
+                    terms = set(re.findall(r'[a-z]{4,}',item[1].lower())) - {'file','jpeg','image','with','view'}
                     return sum(t in narrative for t in terms)-used.get(item[0],0)*10
-                available = [item for item in photos if not item[2].startswith('Conakry location') or used.get(item[0],0)<2]
+                available = [item for item in photos if item[0] != last_photo and (
+                    not item[2].startswith('Conakry location') or used.get(item[0],0)<2)]
                 photo = max(available,key=rank) if available else None
+            last_photo = photo[0] if photo else None
             if photo:
                 used[photo[0]]=used.get(photo[0],0)+1
             kind = 1 if photo else 2 if ocean and (i+j)%3 else 0
@@ -149,6 +157,8 @@ def draw(ctx,package,starts,total,root,width,height,fps):
         log.warning('Archive unavailable (%s)',type(exc).__name__)
         photos,coord = [],None
     photos = supplement_cinema_media(package, root, photos)
+    if len(photos) < min(4, max(1, round(total/(fps*12)))):
+        package["visual_review"] = "Insufficient subject photography for a documentary"
     log.info('Full-screen renderer %s, %d archive images',ctx.info['GL_RENDERER'],len(photos))
     guinea = '2008 guinean coup' in (package.get('topic','')+' '+unquote(package.get('source_url','')).replace('_',' ')).lower()
     if guinea:
@@ -156,8 +166,10 @@ def draw(ctx,package,starts,total,root,width,height,fps):
     gl['pin'].value = int(guinea)
     gl['location'].value = (coord['lon'],coord['lat']) if coord else (0.,0.)
     gl['earth'].value,gl['photo'].value,gl['card'].value = 0,1,2
-    credits = ['Earth texture — NASA Blue Marble 2002, https://commons.wikimedia.org/wiki/File:Blue_Marble_2002.jpg']
+    credits = []
     for n,(a,b,kind,pic,title) in enumerate(shots(package,starts,total,photos,fps)):
+        if kind == 0 and not any(c.startswith("Earth texture") for c in credits):
+            credits.append("Earth texture — NASA Blue Marble 2002, https://commons.wikimedia.org/wiki/File:Blue_Marble_2002.jpg")
         if pic:
             with Image.open(pic[0]) as im:
                 image = upload(im.convert('RGB'),1)
@@ -180,4 +192,5 @@ def draw(ctx,package,starts,total,root,width,height,fps):
         caption.release()
         image.release()
     marker = '\n\nVisuals (cropped and animated)\n'
-    package['description'] = package['description'].split(marker)[0]+marker+'\n'.join(credits)
+    if credits:
+        package['description'] = package['description'].split(marker)[0]+marker+'\n'.join(credits)

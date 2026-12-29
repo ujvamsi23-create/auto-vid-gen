@@ -206,7 +206,9 @@ def prepare_background_music(
                 if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
             )
     if candidates:
-        chosen = random.choice(candidates)
+        default = "earthlight.m4a" if duration_sec > 75 else "quiet-orbit.m4a"
+        preferred = [track for track in candidates if track.name == default]
+        chosen = random.choice(preferred or candidates)
         fade_start = max(0.0, duration_sec - 2.5)
         subprocess.run(
             [

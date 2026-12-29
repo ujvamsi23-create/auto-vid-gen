@@ -172,6 +172,16 @@ def ensure_tasteful_subscribe_cta(package: dict[str, Any], *, is_long: bool = Fa
     return package
 
 
+def editorial_issue(package: dict[str, Any]) -> str:
+    """Do not schedule filler pictures or unsupported historical particulars."""
+    if package.get("visual_review"):
+        return str(package["visual_review"])
+    if package.get("subject") and not package.get("source_url") and package.get("genre") != "sci-fi":
+        if re.search(r"\b(?:1[0-9]{3}|20[0-9]{2})\b", str(package.get("narration", ""))):
+            return "Spoken dates need a supporting source"
+    return ""
+
+
 def validate_pre_render_package(package: dict[str, Any], dst_w: int, dst_h: int) -> None:
     """Enforce script completeness and Full HD targets before spawning renders."""
     narration = " ".join(str(package.get("narration") or "").split())

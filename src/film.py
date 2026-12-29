@@ -40,14 +40,15 @@ class Shot:
     mask_footer: bool = False
 
 
-def camera(shot, n):
+def camera(shot, n, *, size=(W, H)):
     """Use a subpixel camera on a native-resolution source, never scale up."""
+    W, H = size
     frame = cv2.imdecode(np.fromfile(shot.source, np.uint8), cv2.IMREAD_COLOR)
     if frame is None or not full_hd(frame.shape[1], frame.shape[0]):
         raise ValueError(f"Missing or sub-HD photograph: {shot.source.name}")
     h, w = frame.shape[:2]
-    if not shot.black_space and h < H:
-        raise ValueError("Full-height vertical shot requires 1920 source lines")
+    if not shot.black_space and (h < H or w < W):
+        raise ValueError("Source cannot fill the frame at native resolution")
     # Prefilter very large originals once before moving the camera.
     shrink = min(1., 1.45 * W / (w * min(shot.width)))
     if shrink < 1 and (shot.black_space or h * shrink >= H):
@@ -59,6 +60,11 @@ def camera(shot, n):
         fade = np.linspace(0,1,edge,dtype=np.float32)[:,None,None]
         frame[:edge] = frame[:edge]*fade
         frame[-edge:] = frame[-edge:]*fade[::-1]
+        if W > H:
+            outer = max(12, w//20)
+            alpha = np.linspace(0,1,outer,dtype=np.float32)[None,:,None]
+            frame[:,:outer] = frame[:,:outer] * alpha
+            frame[:,-outer:] = frame[:,-outer:] * alpha[:,::-1]
         if shot.mask_footer:
             frame[-max(1, h//41):] = 0
             frame[-edge:-max(1, h//41)] = frame[-edge:-max(1,h//41)] * np.linspace(
@@ -89,7 +95,7 @@ def _font(size, kind):
 
 @lru_cache(maxsize=90)
 def lettering(line, size, kind, color, max_width):
-    while size > 25 and _font(size, kind).getlength(line) > max_width:
+    while size > 15 and _font(size, kind).getlength(line) > max_width:
         size -= 2
     f = _font(size, kind)
     l, t, r, b = f.getbbox(line)
@@ -104,6 +110,7 @@ def lettering(line, size, kind, color, max_width):
 
 
 def title(frame, line, y, size, color=PAPER, *, kind="bold", x=502, max_width=836, opacity=1.):
+    opacity = max(0., min(1., opacity))
     fg, inv = lettering(line, size, kind, color, max_width)
     h,w = fg.shape[:2]
     left, top = x-w//2, int(y)-h//2

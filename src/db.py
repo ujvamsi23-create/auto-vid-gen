@@ -229,7 +229,7 @@ class HistoryDB:
                 """
                 SELECT run_id, status, video_path
                 FROM episodes
-                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
+                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED')
                   AND COALESCE(video_path, '') != ''
                   AND COALESCE(error_message, '') NOT LIKE '%Verify publication manually%'
                 ORDER BY id ASC
@@ -255,13 +255,13 @@ class HistoryDB:
             )
 
     def get_retryable_uploads(self) -> list[dict[str, Any]]:
-        """Return failed/local rendered episodes safe to retry uploading to YouTube."""
+        """Return scheduled or failed submissions. Local previews stay local."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT run_id, status, video_path, script_json, COALESCE(error_message, '') AS error_message
                 FROM episodes
-                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED', 'RENDERED_LOCAL')
+                WHERE status IN ('QUEUED_UPLOAD', 'UPLOAD_FAILED', 'PARTIAL_PUBLISHED')
                   AND COALESCE(video_path, '') != ''
                   AND COALESCE(error_message, '') NOT LIKE '%Verify publication manually%'
                 ORDER BY id ASC

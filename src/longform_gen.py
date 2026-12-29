@@ -206,11 +206,12 @@ Return JSON strictly matching the schema."""
         facts_block = "\n".join(f"- {f[:350]}" for f in dossier.summary_facts[:6])
         schema = {
             "type": "object",
-            "required": ["narration", "on_screen_bullets", "region_label"],
+            "required": ["narration", "on_screen_bullets", "region_label", "subject"],
             "properties": {
                 "narration": {"type": "string"},
                 "on_screen_bullets": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "string"}},
                 "region_label": {"type": "string"},
+                "subject": {"type": "string"},
             },
         }
         prompt = f"""Write Chapter {chapter_num} of {total_chapters} for the documentary "{outline_title}".
@@ -222,8 +223,9 @@ Verified Source Facts ({dossier.source_name}, {dossier.published_at}):
 {facts_block}
 
 Requirements:
-- Write 115 to 150 words of smooth, authoritative spoken narration (short clear sentences, zero stage directions, zero invented numbers).
-- Open with immediate narrative momentum and close with an intriguing bridge or payoff ({'include one calm, tasteful Like & Subscribe invitation for future deep dives at the very end' if chapter_num == total_chapters else 'leave an open curiosity bridge into the next chapter'}).
+- Write 115 to 150 spoken words. Explain one concrete detail at a time to a curious listener. Use contractions, varied sentences and pauses. No stage directions, invented quotes, repetition, or unsupported numbers.
+- Open with a question the available facts can answer. Close with a clear payoff or a transition to the next chapter. Avoid generic subscription requests.
+- For subject, choose a specific place, physical object or landmark named in this chapter for a photo search. Use two to four words.
 - Provide 2 to 3 concise on-screen fact bullets (under 10 words each) directly grounded in the facts above.
 - Provide a short 1-3 word uppercase region/context label (e.g., "{dossier.region_hint}" or "HISTORICAL CONTEXT").
 Return JSON strictly matching the schema."""
@@ -250,6 +252,8 @@ Return JSON strictly matching the schema."""
             "narration": " ".join(body["narration"].split()),
             "on_screen_bullets": [b.strip()[:90] for b in bullets],
         }
+        if _text(body.get("subject")):
+            chapter["subject"] = " ".join(body["subject"].split()[:4])
         candidate = chapters + [chapter]
         validate_package_safety({"chapters": candidate, "narration": " ".join(c["narration"] for c in candidate)},
                                 source_facts=dossier.summary_facts)

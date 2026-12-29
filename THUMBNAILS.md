@@ -1,6 +1,6 @@
 # Documentary covers
 
-The production SQLite history acts as the queue. Each saved 16:9 chaptered script is eligible for artwork during rendering. Shorts, failed jobs and local-only videos cannot have artwork published. The five original video IDs and artwork are recorded in [the design prompts](data/thumbnails/prompts.md).
+The production SQLite history acts as the queue. Each saved 16:9 documentary or long commentary is eligible for artwork during rendering and while queued. The release task checks for staged artwork even when the video queue is empty. It keeps generating covers during a permission hold, then retries the thumbnail separately. Shorts, failed jobs and local-only videos cannot have artwork published. The five original video IDs and artwork are recorded in [the design prompts](data/thumbnails/prompts.md).
 
 ## Design
 

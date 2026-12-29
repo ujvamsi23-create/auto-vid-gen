@@ -54,6 +54,25 @@ class UploadQueueTests(unittest.TestCase):
             conn.execute("UPDATE pipeline_state SET value='2000-01-01T00:00:00+00:00' "
                          "WHERE key='upload_cooldown_until'")
 
+    def test_immediate_publish_before_another_generation_cycle(self):
+        self.upload.return_value = "https://youtube.test/instant"
+        self.assertEqual(self.runner.run_once(), 0)
+        self.upload.assert_called_once()
+        self.assertEqual(self.db.get_retryable_uploads(), [])
+        with self.db._connect() as conn:
+            row = conn.execute("SELECT status, youtube_url FROM episodes").fetchone()
+        self.assertEqual(tuple(row), ("PUBLISHED", "https://youtube.test/instant"))
+
+    def test_pending_release_is_independent_of_the_render_lock(self):
+        from src.catchup import acquire_pipeline_lock
+        self.db.set_upload_cooldown(1)
+        self.runner.run_once()
+        self.expire()
+        self.upload.return_value = "https://youtube.test/ready"
+        with acquire_pipeline_lock(self.root / "pipeline.lock", wait_sec=0):
+            self.assertEqual(retry_missed_uploads(self.runner), 1)
+        self.upload.assert_called_once()
+
     def test_limit_queues_new_renders_and_replays_oldest_first_after_restart(self):
         def at_limit(path, package, reserve):
             reserve()
@@ -119,10 +138,25 @@ class UploadQueueTests(unittest.TestCase):
 
     def test_limit_expiring_during_render_preserves_queue_order(self):
         self.db.set_upload_cooldown(1)
-        with patch.object(self.db, "get_upload_cooldown_remaining", side_effect=[1, 0]):
-            self.assertEqual(self.runner.run_once(), 0)
+        self.runner.run_once()
         self.upload.assert_not_called()
-        self.assertEqual(len(self.db.get_retryable_uploads()), 1)
+        first = self.db.get_retryable_uploads()[0]["run_id"]
+        self.upload.side_effect = ["https://youtube.test/old", "https://youtube.test/new"]
+        def expire_during_render(*args):
+            self.expire()
+            return self.render(*args)
+        with patch("main.render_longform", side_effect=expire_during_render):
+            self.assertEqual(self.runner.run_once(), 0)
+        self.assertEqual(self.upload.call_count, 2)
+        self.assertEqual(self.upload.call_args_list[0].args[1]["topic"], first)
+        self.assertFalse(self.db.get_retryable_uploads())
+
+    def test_local_preview_never_joins_the_public_queue(self):
+        self.runner.skip_upload = True
+        self.runner.run_once()
+        self.runner.skip_upload = False
+        self.assertEqual(retry_missed_uploads(self.runner), 0)
+        self.upload.assert_not_called()
 
     def test_explicit_daily_cap_does_not_override_other_policy_errors(self):
         self.upload.side_effect = RejectedUpload(403, "dailyLimitExceeded")

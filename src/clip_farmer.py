@@ -32,7 +32,7 @@ from src.render_guardrails import (
     validate_pre_render_package,
 )
 from src.safety_filter import SafetyPolicyError, validate_package_safety
-from src.script_gen import _extract_json_object
+from src.script_gen import _extract_json_object, _validate_lunar_claims, _validate_starlight_claims
 from src.studio_gl import build_subscribe_overlay_png
 
 
@@ -41,7 +41,7 @@ CLIP_THEMES: tuple[tuple[str, str, str], ...] = (
     ("deep ocean discoveries", "underwater volcano ocean exploration", "amazed documentary"),
     ("historical aviation", "vintage aircraft flight wind tunnel", "high-energy storytelling"),
     ("extreme weather physics", "hurricane storm formation earth satellite", "vivid breakdown"),
-    ("microscopic engineering", "rocket engine test solar storm telescope", "fast curiosity hook"),
+    ("cooling a rocket nozzle", "rocket engine test", "engineering explainer"),
     ("everyday AI & tech satire", "retro computer laboratory robotics", "witty comedy dialogue"),
     ("solar observatory mysteries", "solar flare corona nasa observatory", "dramatic space breakdown"),
     ("iceberg & glacier dynamics", "arctic glacier calving ocean satellite", "cinematic wonder"),
@@ -49,7 +49,40 @@ CLIP_THEMES: tuple[tuple[str, str, str], ...] = (
     ("magnetic aurora physics", "aurora borealis earth atmosphere space", "visual science hook"),
     ("mechanical computing pioneers", "vintage mechanical calculator laboratory", "quirky history satire"),
     ("deep space telescopes", "nebula galaxy telescope mirror nasa", "fast wonder hook"),
+    ("wheel tracks on Mars", "Curiosity rover tracks", "field observation"),
+    ("how clouds cast shadows from orbit", "cloud shadows Earth", "visual science hook"),
+    ("flight feathers and silent turns", "owl flight", "nature documentary"),
+    ("folding mirrors on a space telescope", "Webb mirror deployment", "engineering"),
+    ("sand dunes moving across a desert", "sand dunes", "visual science hook"),
+    ("the shadow of a mountain at sunrise", "mountain shadow sunrise", "observation"),
+    ("reusable rocket landings", "rocket landing", "engineering"),
+    ("why ocean waves bend near shore", "breaking waves", "nature documentary"),
+    ("a spacesuit glove on a spacewalk", "spacewalk gloves", "engineering"),
+    ("the changing shape of a river bend", "meandering river", "satellite view"),
+    ("how pelicans glide above waves", "pelicans gliding", "nature documentary"),
+    ("sunlight reflecting off the ocean from space", "ocean sunglint", "satellite view"),
 )
+
+
+def _theme_candidates(db: HistoryDB, index: int):
+    """Try unused subjects first, then request new angles within familiar themes."""
+    offset = index % len(CLIP_THEMES)
+    rotation = CLIP_THEMES[offset:] + CLIP_THEMES[:offset]
+    return sorted(rotation, key=lambda theme: db.is_duplicate_topic(theme[0]))
+
+
+def validate_commentary(pkg, is_long):
+    """Review actual speech before reserving the episode and downloading media."""
+    narration = str(pkg.get("narration") or "")
+    if len(narration.split()) < (200 if is_long else 55):
+        raise ValueError("Commentary too short")
+    # Source sound is discarded in the edit, so the narrator cannot cue it.
+    if re.search(r"\b(?:can you hear|listen to (?:this|the sound)|turn (?:up |on )?your volume)\b", narration, re.I):
+        raise ValueError("Commentary promises source audio")
+    if re.search(r"\b(?:first up|next we have|stay curious|like and subscribe|cosmic ballet)\b", narration, re.I):
+        raise ValueError("Replace stock transitions with a specific explanation")
+    _validate_lunar_claims(pkg)
+    _validate_starlight_claims(pkg)
 
 COMEDY_VOICES: dict[str, tuple[str, str]] = {
     "ROHAN": ("en-IN-PrabhatNeural", "-2%"),
@@ -72,7 +105,7 @@ def fetch_claim_free_clips(
     query: str,
     out_dir: Path,
     max_clips: int = 5,
-    min_alignment: float = 0.20,
+    min_alignment: float = 0.55,
 ) -> list[ClaimFreeClip]:
     """Download only verified Public Domain / CC0 / CC-BY moving clips aligned to the script topic."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -338,8 +371,7 @@ class ClipFarmGenerator:
             ep_idx = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
         recent_topics = list(self.db.get_recent_topics(limit=35))
 
-        for attempt in range(4):
-            theme_label, clip_query, tone = CLIP_THEMES[(ep_idx + attempt) % len(CLIP_THEMES)]
+        for attempt, (theme_label, clip_query, tone) in enumerate(_theme_candidates(self.db, ep_idx)[:4]):
             use_comedy_skit = (not is_long) and ((ep_idx + attempt) % 2 == 1 or "comedy" in tone)
             avoid = "\n".join(f"- {t}" for t in recent_topics[:35]) or "- None yet"
 
@@ -387,11 +419,17 @@ Return JSON strictly matching schema."""
                         "description": {"type": "string"},
                         "hashtags": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
                         "clip_query": {"type": "string"},
-                        "narration": {"type": "string"},
+                        "narration": {
+                            "type": "array", "items": {"type": "string"},
+                            "minItems": 22 if is_long else 8,
+                            "maxItems": 28 if is_long else 10,
+                        },
                     },
                 }
                 prompt = f"""Write a high-retention commentary script for a public-domain video clip compilation ({'16:9 long-form' if is_long else '9:16 short'}).
 Theme: {theme_label} | Tone: {tone}
+Choose a specific new question within the theme and use it as the topic. Use one spoken sentence per array item.
+Give a concrete example, show cause and effect, and avoid unsupported statistics or invented events.
 Visual clip query (keep clip_query literal and aligned to actual public-domain footage): {clip_query}
 Word count: {word_range}. Open in sentence 1 with an irresistible visual mystery hook, build curiosity mid-video, and resolve the opening mystery in the final line. Speak conversationally, with no channel plugs or stage directions. Zero textbook stiffness, zero controversy.
 Do NOT repeat or loosely copy any of these topics:
@@ -420,6 +458,14 @@ Return JSON strictly matching schema."""
                 pkg["mode"] = "comedy_skit"
             else:
                 pkg["mode"] = "clip_commentary"
+                sentences = pkg.get("narration")
+                if isinstance(sentences, list):
+                    pkg["narration"] = " ".join(s.strip() for s in sentences if isinstance(s, str))
+                try:
+                    validate_commentary(pkg, is_long)
+                except (KeyError, ValueError) as exc:
+                    self.logger.warning("Commentary failed review (%s)", exc)
+                    continue
             pkg["format"] = "16:9" if is_long else "9:16"
             pkg["genre"] = "comedy" if use_comedy_skit else "future-tech"
             pkg["is_clip_farm"] = True
@@ -544,11 +590,15 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
 
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         root = Path(temp)
+        query = str(package.get("clip_query") or package.get("topic") or "")
+        if score_clip_alignment(query, str(package.get("narration", ""))) < .5:
+            query = str(package.get("topic") or "")
+            package["clip_query"] = query
         clips = fetch_claim_free_clips(
-            str(package.get("clip_query") or package.get("topic") or ""),
+            query,
             root / "clips",
             max_clips=6,
-            min_alignment=0.20,
+            min_alignment=0.55,
         )
 
         if package.get("dialogue"):
@@ -597,6 +647,8 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
                     "on_screen_bullets": [str(package.get("topic", ""))[:80]],
                 }],
             }
-            return render_longform(fallback_pkg, output, settings)
+            rendered = render_longform(fallback_pkg, output, settings)
+            package.update(fallback_pkg)
+            return rendered
         from src.preview import render
         return render(package, output, prepared_audio=(voice_wav, timed_beats, total_dur, bgm_wav))

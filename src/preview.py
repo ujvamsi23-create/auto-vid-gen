@@ -408,7 +408,9 @@ def render(story, output, *, prepared_audio=None):
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     logging.getLogger("auto_vid_gen").warning("Clip assembly unavailable (%s)", type(exc).__name__)
 
-        # Prefer OpenGL 3D PBR raymarched visuals when enabled for regular Shorts
+        if not is_worked:
+            story["visual_review"] = "No matching Full HD footage or photographic sequence"
+        # Keep the graphics pass for a local preview only when subject coverage is missing.
         total_frames = max(1, sum(b.frame_count for b in timed_beats))
         gl_stream: tuple[bytes, object] | None = None
         if not is_worked and os.getenv("ENABLE_STUDIO_GL", "true").strip().lower() not in {"0", "false", "no", "off"}:

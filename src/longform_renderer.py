@@ -280,7 +280,8 @@ def _encode_video(cmd: list[str], root: Path, frames: Callable[[], Iterator[byte
         target.unlink(missing_ok=True)
 
 
-def render_longform(package: dict[str, Any], output_path: Path, settings: Settings) -> Path:
+def render_longform(package: dict[str, Any], output_path: Path, settings: Settings, *,
+                    sequence=None, speech=None) -> Path:
     """Render a 16:9 documentary with gapless continuous chapter speech, Ken Burns photos, and timestamps."""
     ffmpeg = os.getenv("FFMPEG_BIN") or shutil.which("ffmpeg") or r"C:\Program Files (x86)\EaseUS\Fixo\ffmpeg.exe"
     chapters = package.get("chapters") or []
@@ -290,7 +291,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
     chapters = package.get("chapters") or []
 
     cinematic = os.getenv("LONGFORM_CINEMA", "1") != "0"
-    voice = settings.longform_voice or "en-GB-RyanNeural"
+    voice = "en-US-AvaMultilingualNeural" if package.get("series") == "orbital-stories" else settings.longform_voice or "en-GB-RyanNeural"
     if cinematic:
         voice = os.getenv("CINEMA_VOICE") or voice
     genre = str(package.get("genre", "geopolitics")).lower()
@@ -321,7 +322,7 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
         for ch_idx, ch in enumerate(chapters):
             ch_dir = root / f"ch_{ch_idx:02d}"
             ch_dir.mkdir(parents=True, exist_ok=True)
-            ch_wav, ch_beats, ch_dur = synthesize_continuous_speech(
+            ch_wav, ch_beats, ch_dur = (speech or synthesize_continuous_speech)(
                 full_text=str(ch["narration"]).strip(),
                 root=ch_dir,
                 ffmpeg=ffmpeg,
@@ -497,10 +498,22 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                     yield image.tobytes()
 
         if cinematic:
+            from src.documentary import chapter_photos, photo_frames, with_captions
+            if sequence is None and (all(ch.get("subject") for ch in chapters) or package.get("clip_query")):
+                sequence = chapter_photos(package, root)
+            if sequence:
+                def photography():
+                    yield from photo_frames(package, sequence, chapter_start_frames, total_frames, all_beats, FPS)
+                _encode_video(cmd, root, photography, total_frames).replace(output)
+                audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=running_sec - 0.5)
+                return output
+
+        if cinematic:
             try:
                 from src.cinema import frames as cinema_frames
                 def film():
-                    yield from cinema_frames(package, chapter_start_frames, total_frames, root, WIDTH, HEIGHT, FPS)
+                    frames = cinema_frames(package, chapter_start_frames, total_frames, root, WIDTH, HEIGHT, FPS)
+                    yield from with_captions(frames, package, all_beats, chapter_start_frames, FPS)
                 _encode_video(cmd, root, film, total_frames).replace(output)
                 audit_rendered_video(output, WIDTH, HEIGHT, ffmpeg, min_duration_sec=running_sec - 0.5)
                 return output
@@ -508,6 +521,8 @@ def render_longform(package: dict[str, Any], output_path: Path, settings: Settin
                 logging.getLogger("auto_vid_gen").exception("Cinema unavailable, retaining audio for standard render")
                 for attempt in range(2):
                     (root / f"longform-{attempt}.mp4").unlink(missing_ok=True)
+        if not stage_images:
+            package["visual_review"] = "No matched documentary pictures available"
         if not stage_images and os.getenv("ENABLE_STUDIO_GL", "true").strip().lower() not in {"0", "false", "no", "off"}:
             try:
                 gl_beats = [replace(bt, start_sec=ch_off + bt.start_sec, end_sec=ch_off + bt.end_sec) for _, _, bt, _, ch_off in all_beats]

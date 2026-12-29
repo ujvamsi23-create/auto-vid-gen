@@ -11,13 +11,14 @@ import shutil
 import sqlite3
 import subprocess
 import time
+import tempfile
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 import requests
 
 from src.catchup import acquire_pipeline_lock
-from src.media_utils import create_gradient_backdrop
+from src.photography import commons_photos, nasa_photos
 from src.process_utils import hidden_subprocess_kwargs
 from src.uploader import YOUTUBE_TOKEN_URI, YOUTUBE_UPLOAD_SCOPE
 
@@ -29,14 +30,14 @@ def video_id(url):
 
 def check_image(content):
     with Image.open(BytesIO(content)) as img:
-        if img.format != "JPEG" or img.size != (1280, 720) or len(content) > 2 * 1024**2:
-            raise ValueError("Expected a 1280 x 720 JPEG smaller than 2 MiB")
+        if img.format != "JPEG" or img.size not in {(1280, 720), (1920, 1080), (3840, 2160)} or len(content) > 2 * 1024**2:
+            raise ValueError("Expected a 16:9 HD JPEG smaller than 2 MiB")
         img.load()
 
 
 def public_image(video):
     response = requests.get(f"https://i.ytimg.com/vi/{video}/maxresdefault.jpg",
-                            params={"v": int(datetime.now().timestamp())}, timeout=12)
+                            headers={"Cache-Control": "no-cache"}, timeout=12)
     response.raise_for_status()
     check_image(response.content)
     return response.content
@@ -82,9 +83,10 @@ def encode_image(source, target):
     with Image.open(source) as img:
         if img.format not in {"PNG", "JPEG"} or img.width < 1280 or abs(img.width / img.height - 16/9) > 0.04:
             raise ValueError("Choose a landscape 16:9 PNG or JPEG at least 1280 pixels wide")
+        width = 1920 if img.width >= 1920 else 1280
         img.verify()
     result = subprocess.run([ffmpeg, "-loglevel", "error", "-nostdin", "-i", str(source.resolve()),
-        "-vf", "scale=1280:720:flags=lanczos,setsar=1", "-frames:v", "1", "-q:v", "2",
+        "-vf", f"scale={width}:{width*9//16}:flags=lanczos,setsar=1", "-frames:v", "1", "-q:v", "2",
         "-pix_fmt", "yuvj444p", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
         capture_output=True, check=True, timeout=45, **hidden_subprocess_kwargs())
     check_image(result.stdout)
@@ -102,7 +104,7 @@ class ThumbnailQueue:
             return []
         with closing(sqlite3.connect(self.settings.db_path.as_uri() + "?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT run_id,script_json,status,youtube_url FROM episodes "
-                              "WHERE status IN ('PUBLISHED','IN_PROGRESS') ORDER BY id").fetchall()
+                              "WHERE status IN ('PUBLISHED','IN_PROGRESS','QUEUED_UPLOAD') ORDER BY id").fetchall()
         result = []
         for run, raw, status, url in rows:
             if not re.fullmatch(r"[a-fA-F0-9-]{36}", run):
@@ -111,7 +113,7 @@ class ThumbnailQueue:
                 script = json.loads(raw)
             except (TypeError, ValueError):
                 continue
-            if not isinstance(script, dict) or script.get("format") != "16:9" or not script.get("chapters"):
+            if not isinstance(script, dict) or script.get("format") != "16:9" or not (script.get("chapters") or script.get("is_clip_farm")):
                 continue
             video = video_id(url) if status == "PUBLISHED" else None
             if status == "PUBLISHED" and not video:
@@ -124,7 +126,7 @@ class ThumbnailQueue:
                 ready = self.root / "ready" / (run + ".jpg")
             result.append(dict(run=run, video=video, title=script["title"], topic=script.get("topic"),
                                summary=str(script.get("description", ""))[:500],
-                               chapters=[ch.get("chapter_title") for ch in script["chapters"]],
+                               chapters=[ch.get("chapter_title") for ch in script.get("chapters", [])],
                                artwork=ready.name if ready.exists() else None))
         return result
 
@@ -203,6 +205,7 @@ class ThumbnailQueue:
         info = json.loads((self.root / "receipts" / (video + ".json")).read_text())
         raw = public_image(video)
         with Image.open(BytesIO(raw)) as current, Image.open(self.root / "ready" / info["artwork"]) as target:
+            target = target.resize(current.size, Image.Resampling.LANCZOS)
             points = [(x,y) for x in range(5,1280,10) for y in range(5,720,10)]
             delta = sum(abs(a-b) for p in points for a,b in zip(current.getpixel(p), target.getpixel(p)))
         error = delta / (3 * len(points))
@@ -273,86 +276,51 @@ def _design_thumbnail_concept(settings, job: dict) -> dict[str, str]:
 
 
 def _fetch_open_source_cover_image(query: str) -> Image.Image | None:
-    """Fetch a clean high-resolution public-domain/CC landscape image from Wikimedia or NASA."""
-    headers = {"User-Agent": "ParallaxPulseMediaBot/1.0"}
-    try:
-        r = requests.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": query,
-                "gsrlimit": 5,
-                "prop": "pageimages",
-                "piprop": "thumbnail",
-                "pithumbsize": 1600,
-                "format": "json",
-            },
-            headers=headers,
-            timeout=6,
-        )
-        r.raise_for_status()
-        for page in r.json().get("query", {}).get("pages", {}).values():
-            thumb = page.get("thumbnail", {})
-            url = str(thumb.get("source", ""))
-            if not url or url.lower().endswith(".svg") or int(thumb.get("width", 0)) < 720:
-                continue
-            img_r = requests.get(url, headers=headers, timeout=8)
-            img_r.raise_for_status()
-            with Image.open(BytesIO(img_r.content)) as im:
-                return im.convert("RGB")
-    except Exception:
-        pass
-
-    try:
-        nasa = requests.get(
-            "https://images-api.nasa.gov/search",
-            params={"q": query, "media_type": "image"},
-            headers=headers,
-            timeout=6,
-        )
-        nasa.raise_for_status()
-        for item in nasa.json().get("collection", {}).get("items", [])[:4]:
-            for link in item.get("links", []):
-                href = str(link.get("href", ""))
-                if href.lower().endswith((".jpg", ".jpeg", ".png")):
-                    img_r = requests.get(href, headers=headers, timeout=8)
-                    img_r.raise_for_status()
-                    with Image.open(BytesIO(img_r.content)) as im:
+    """Start with a Full HD photograph, then compose the channel's thumbnail."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for lookup in (lambda: commons_photos([query], root, 2), lambda: nasa_photos(query, root, 2)):
+            for path, _, _ in lookup():
+                with Image.open(path) as im:
+                    if im.width >= 1920 and im.height >= 1080:
                         return im.convert("RGB")
-    except Exception:
-        pass
     return None
 
 
 def generate_open_source_thumbnail(settings, job: dict, logger: logging.Logger | None = None) -> Path | None:
-    """Autonomously generate & stage a crisp 1280x720 thumbnail using local open-source AI."""
+    """Stage a high-contrast cover that remains readable at phone size."""
     queue = ThumbnailQueue(settings)
     concept = _design_thumbnail_concept(settings, job)
-    bg_img = _fetch_open_source_cover_image(concept["query"]) or create_gradient_backdrop(
-        1280, 720, "#070c1a", concept["accent"], "#1d4ed8"
-    )
+    bg_img = _fetch_open_source_cover_image(concept["query"])
+    if bg_img is None:
+        # Retry when media search recovers. Do not publish a blank gradient.
+        if logger:
+            logger.warning("Waiting for an HD cover photo for %s", job["run"])
+        return None
     from PIL import ImageOps
-    canvas = ImageOps.fit(bg_img, (1280, 720), method=Image.Resampling.LANCZOS).convert("RGBA")
-
-    # Left-heavy editorial dark gradient overlay so bold headline stays razor sharp
-    scrim = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(scrim)
-    for x in range(1280):
-        alpha = int(235 * max(0.0, 1.0 - (x / 920.0)) ** 1.15)
-        sd.line((x, 0, x, 720), fill=(5, 9, 18, alpha))
-    canvas = Image.alpha_composite(canvas, scrim).convert("RGB")
-
-    d = ImageDraw.Draw(canvas)
-    accent = concept["accent"]
-    # 6%+ safe margins around bold condensed stacked headline on left half
-    d.rectangle((78, 178, 176, 188), fill=accent)
-    for size in (112, 98, 86, 74):
-        f1 = _thumb_font(size)
-        if f1.getlength(concept["line1"]) <= 640 and f1.getlength(concept["line2"]) <= 640:
-            break
-    d.text((78, 212), concept["line1"], font=f1, fill="#F8FAFC", anchor="lt", stroke_width=4, stroke_fill="#030712")
-    d.text((78, 212 + int(size * 1.15)), concept["line2"], font=f1, fill=accent, anchor="lt", stroke_width=4, stroke_fill="#030712")
+    width, height = 1920, 1080
+    canvas = ImageOps.fit(bg_img, (width, height), method=Image.Resampling.LANCZOS,
+                          centering=(.35, .5)).convert("RGBA")
+    shade = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(shade)
+    for x in range(width):
+        opacity = max(0., min(1., (1350-x)/860))
+        draw.line((x, 0, x, height), fill=(3, 9, 18, int(225*opacity)))
+    canvas = Image.alpha_composite(canvas, shade).convert("RGB")
+    draw = ImageDraw.Draw(canvas)
+    lines = [concept["line1"], concept["line2"]]
+    fonts = []
+    for line in lines:
+        size = 260
+        while size > 48 and _thumb_font(size).getlength(line) > 950:
+            size -= 4
+        fonts.append(_thumb_font(size))
+    heights = [font.getbbox(line)[3] - font.getbbox(line)[1] for font, line in zip(fonts, lines)]
+    top = (height - sum(heights) - 24)//2
+    for line, font, h, color in zip(lines, fonts, heights, ["#fff9ec", "#ffce21"]):
+        draw.text((100, top+8), line, font=font, fill="#050911", anchor="lt", stroke_width=10)
+        draw.text((100, top), line, font=font, fill=color, anchor="lt", stroke_width=4, stroke_fill="#050911")
+        top += h+24
 
     art_dir = queue.root / "artwork"
     art_dir.mkdir(parents=True, exist_ok=True)
@@ -369,12 +337,12 @@ def after_publish(settings, run_id, logger: logging.Logger):
     # never invalidate that receipt or send the video through the uploader again.
     try:
         queue = ThumbnailQueue(settings)
-        if queue.blocked():
-            logger.warning("Thumbnail queued until YouTube grants custom thumbnail permission")
-            return
         job = queue.find(run_id)
         if job and not job["artwork"]:
             generate_open_source_thumbnail(settings, job, logger=logger)
+        if queue.blocked():
+            logger.warning("Artwork staged. YouTube custom thumbnails require channel feature eligibility.")
+            return
         logger.info("Long-form artwork: %s", queue.apply(run_id))
     except Exception as e:
         logger.warning("Thumbnail deferred for %s (%s)", run_id, type(e).__name__)
