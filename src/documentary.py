@@ -118,5 +118,4 @@ def photo_frames(package, sequence, starts, total, beats, fps):
                           43, GOLD, x=960, kind="label", max_width=1500, opacity=fade)
                 title(frame, lines[cursor][1], 911, 62, x=960, max_width=1540)
                 yield cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes()
-    marker = "\n\nPhotography and visualizations (cropped and animated)\n"
-    package["description"] = package["description"].split(marker)[0] + marker + "\n".join(credits)
+    package["media_sources"] = credits

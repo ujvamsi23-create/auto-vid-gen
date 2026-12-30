@@ -170,8 +170,7 @@ def try_photo_story(story, root, beats, voice, music, seconds, output):
     shots, lines = photo_timeline([p[0] for p in photos], beats, seconds)
     render_film(shots, lines, voice, seconds, output, music=music)
     used = {shot.source for shot in shots}
-    credits = "\n".join(credit for path, _, credit in photos if path in used)
-    story["description"] = story.get("description", "").strip() + "\n\nPhotography (cropped and animated)\n" + credits
+    story["media_sources"] = [credit for path, _, credit in photos if path in used]
     return True
 
 

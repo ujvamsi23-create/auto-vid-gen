@@ -15,6 +15,7 @@ from src.seed_ingestor import SeedIngestor
 
 
 SYSTEM_PROMPT = """You are an autonomous cinematic showrunner producing original, high-retention vertical shorts.
+Keep all speech and on-screen text free of links, hashtags, credits, file names, IDs and production instructions. End with the story.
 Invent fresh premises with vivid spoken rhythm, concrete opening hooks, and zero filler. Avoid copyrighted characters, invented quotes, and cliché openers.
 Output ONLY valid JSON matching the requested schema."""
 

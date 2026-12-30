@@ -142,7 +142,7 @@ class TestHistoryAndValidation(unittest.TestCase):
 
     @patch("src.uploader.requests.post")
     @patch("src.uploader.requests.get")
-    def test_uploader_includes_monetization_cta_in_ig_caption(self, mock_get: Mock, mock_post: Mock) -> None:
+    def test_uploader_excludes_links_from_ig_caption(self, mock_get: Mock, mock_post: Mock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mp4 = Path(tmp) / "clip.mp4"
             mp4.write_bytes(b"mp4data")
@@ -169,7 +169,8 @@ class TestHistoryAndValidation(unittest.TestCase):
             )
             self.assertEqual(report.instagram_url, "https://instagram.com/reel/99")
             caption_sent = mock_post.call_args_list[0].kwargs["data"]["caption"]
-            self.assertIn("Join our newsletter -> https://example.com", caption_sent)
+            self.assertIn("Desc", caption_sent)
+            self.assertNotIn("https://", caption_sent)
 
     def test_multi_genre_rotation_and_voice_themes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

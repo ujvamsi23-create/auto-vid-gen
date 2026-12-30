@@ -46,7 +46,7 @@ def archive(package, root):
         info = (f.get('imageinfo') or [{}])[0]
         meta = info.get('extmetadata',{})
         license_name = meta.get('LicenseShortName',{}).get('value','')
-        if not re.fullmatch(r'Public domain|CC0|CC BY [234]\.\d',license_name):
+        if license_name not in ('Public domain', 'CC0'):
             continue
         if not full_hd(info.get('width',0), info.get('height',0)) or info['width']<info['height']*.9:
             continue
@@ -57,8 +57,6 @@ def archive(package, root):
         if not author or len(author)>95 or any(c in author for c in '<>'):
             continue
         credit = f"{author} — https://commons.wikimedia.org/wiki/{quote(f['title'].replace(' ','_'))} ({license_name})"
-        if license_name.startswith('CC BY'):
-            credit += ' https://creativecommons.org/licenses/by/'+license_name.split()[-1]+'/'
         if sum(len(item[2]) for item in result)+len(credit)>2200:
             continue
         path = root/f'archive{len(result)}.jpg'
@@ -191,6 +189,5 @@ def draw(ctx,package,starts,total,root,width,height,fps):
             yield screen.read(components=3,alignment=1)
         caption.release()
         image.release()
-    marker = '\n\nVisuals (cropped and animated)\n'
     if credits:
-        package['description'] = package['description'].split(marker)[0]+marker+'\n'.join(credits)
+        package['media_sources'] = credits

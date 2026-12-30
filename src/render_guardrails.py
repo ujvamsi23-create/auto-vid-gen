@@ -12,6 +12,7 @@ from typing import Any
 from PIL import Image
 
 from src.process_utils import hidden_subprocess_kwargs
+from src.public_copy import publication_issue, spoken_issue
 
 
 STOP_WORDS = frozenset({
@@ -174,6 +175,9 @@ def ensure_tasteful_subscribe_cta(package: dict[str, Any], *, is_long: bool = Fa
 
 def editorial_issue(package: dict[str, Any]) -> str:
     """Do not schedule filler pictures or unsupported historical particulars."""
+    issue = publication_issue(package)
+    if issue:
+        return issue
     if package.get("visual_review"):
         return str(package["visual_review"])
     if package.get("subject") and not package.get("source_url") and package.get("genre") != "sci-fi":
@@ -184,6 +188,9 @@ def editorial_issue(package: dict[str, Any]) -> str:
 
 def validate_pre_render_package(package: dict[str, Any], dst_w: int, dst_h: int) -> None:
     """Enforce script completeness and Full HD targets before spawning renders."""
+    issue = spoken_issue(package)
+    if issue:
+        raise ValueError(issue)
     narration = " ".join(str(package.get("narration") or "").split())
     if len(narration.split()) < 10:
         raise ValueError("Pre-render guardrail blocked render: narration too short")

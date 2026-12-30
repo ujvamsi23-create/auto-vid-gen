@@ -17,6 +17,7 @@ from typing import Any
 import requests
 
 from src.config import Settings, get_settings
+from src.public_copy import spoken_issue
 from src.db import HistoryDB
 from src.render_guardrails import has_subscribe_cta
 from src.studio_gl import CAMERA_MOTIONS, SCENE_ARCHETYPES
@@ -231,6 +232,8 @@ def distill_curriculum(
         try:
             pkg = json.loads(script_raw)
         except Exception:
+            continue
+        if spoken_issue(pkg):
             continue
         graded = score_episode(pkg)
         fact = graded["fact"]

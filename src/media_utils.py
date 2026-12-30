@@ -113,6 +113,8 @@ def synthesize_continuous_speech(
     out_wav_name: str = "voice.wav",
 ) -> tuple[Path, list[TimedBeat], float]:
     """Synthesize continuous full-sentence audio with zero inter-line gaps and exact caption timings."""
+    from src.public_copy import require_clean_speech
+    require_clean_speech(full_text)
     full_text = _polish_tts_text(full_text)
     wav_path = root / out_wav_name
     mp3_path = root / f"{out_wav_name}.mp3"

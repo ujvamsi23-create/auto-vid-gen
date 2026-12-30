@@ -13,6 +13,7 @@ import requests
 
 from src.config import Settings
 from src.db import HistoryDB
+from src.public_copy import publication_issue
 from src.storage_cleaner import cleanup_published_videos, delete_video_file
 
 
@@ -141,6 +142,10 @@ def _release_pending(runner) -> int:
             runner.logger.info("Skipping missed-upload replay for %s: file missing on disk.", run_id)
             continue
         package = item["package"]
+        if publication_issue(package) and item.get("status") != "QUEUED_UPLOAD":
+            # Preserve any receipt reconciliation state. Never send a suspect render.
+            runner.logger.warning("Skipped replay of %s pending content review", run_id)
+            continue
         if item.get("status") == "QUEUED_UPLOAD":
             from src.render_guardrails import editorial_issue
             issue = editorial_issue(package)

@@ -128,6 +128,8 @@ class AudioGenerator:
 
     def generate(self, narration: str, work_dir: Path) -> AudioArtifacts:
         """Synthesize voiceover WAV and generate word-timed SRT subtitles."""
+        from src.public_copy import require_clean_speech
+        require_clean_speech(narration)
         work_dir.mkdir(parents=True, exist_ok=True)
         wav_path = work_dir / "narration.wav"
         srt_path = work_dir / "subtitles.srt"

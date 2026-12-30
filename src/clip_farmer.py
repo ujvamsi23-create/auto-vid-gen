@@ -1,4 +1,4 @@
-"""Zero-copyright-claim video clip farming (NASA PD / CC0 / Wikimedia) & multi-character skits."""
+"""Original commentary and skits over screened, reusable footage."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from src.media_utils import USER_AGENT, TimedBeat, synthesize_continuous_speech
 from src.music_gen import build_voice_bgm_filter, prepare_background_music
 from src.ollama_client import generate as generate_ollama
 from src.process_utils import hidden_subprocess_kwargs
+from src.public_copy import spoken_issue
 from src.render_guardrails import (
     audit_rendered_video,
     compute_framing_plan,
@@ -73,6 +74,9 @@ def _theme_candidates(db: HistoryDB, index: int):
 
 def validate_commentary(pkg, is_long):
     """Review actual speech before reserving the episode and downloading media."""
+    issue = spoken_issue(pkg)
+    if issue:
+        raise ValueError(issue)
     narration = str(pkg.get("narration") or "")
     if len(narration.split()) < (200 if is_long else 55):
         raise ValueError("Commentary too short")
@@ -107,7 +111,7 @@ def fetch_claim_free_clips(
     max_clips: int = 5,
     min_alignment: float = 0.55,
 ) -> list[ClaimFreeClip]:
-    """Download only verified Public Domain / CC0 / CC-BY moving clips aligned to the script topic."""
+    """Consider aligned footage that does not require public license links."""
     out_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": USER_AGENT}
     clips: list[ClaimFreeClip] = []
@@ -138,7 +142,7 @@ def fetch_claim_free_clips(
                     break
                 manifest_url = str(item.get("href", ""))
                 meta = (item.get("data") or [{}])[0]
-                if re.search(r"copyright|©|all rights reserved|licensed by", str(meta.get("description", "")), re.I):
+                if re.search(r"copyright|©|all rights reserved|licensed by|\bmusic\b|soundtrack|courtesy of", str(meta.get("description", "")), re.I):
                     continue
                 title = str(meta.get("title") or "NASA Video")[:80]
                 align = score_clip_alignment(query, title)
@@ -170,7 +174,7 @@ def fetch_claim_free_clips(
         except Exception:
             continue
 
-    # 2. Wikimedia Commons Video Search (strictly Public domain / CC0 / CC BY 2-4)
+    # 2. Wikimedia Commons Video Search (only public domain and CC0)
     for q in search_queries[:2]:
         if len(clips) >= max_clips:
             break
@@ -201,7 +205,7 @@ def fetch_claim_free_clips(
                 info = (page.get("imageinfo") or [{}])[0]
                 ext = info.get("extmetadata", {})
                 lic = str(ext.get("LicenseShortName", {}).get("value", ""))
-                if not re.fullmatch(r"Public domain|CC0|CC BY [234]\.\d", lic):
+                if lic not in ("Public domain", "CC0") or str(ext.get("AttributionRequired", {}).get("value", "")).lower() == "true":
                     continue
                 if not full_hd(int(info.get("width", 0)), int(info.get("height", 0))):
                     continue
@@ -225,15 +229,15 @@ def fetch_claim_free_clips(
         except Exception:
             continue
 
-    # 3. Internet Archive Creative Commons & Public Domain Creator Archive (CC0 / CC-BY / PD only)
+    # 3. Only silent films with a public-domain declaration in the Prelinger collection.
     if len(clips) < max_clips:
         try:
             q_terms = " AND ".join(words[:3]) if words else query
             r = requests.get(
                 "https://archive.org/advancedsearch.php",
                 params={
-                    "q": f"({q_terms}) AND mediatype:movies AND (licenseurl:*creativecommons.org/licenses/by/* OR licenseurl:*publicdomain*)",
-                    "fl[]": ["identifier", "title", "creator", "licenseurl"],
+                    "q": f"({q_terms}) AND mediatype:movies AND collection:prelinger AND licenseurl:*publicdomain*",
+                    "fl[]": ["identifier", "title", "creator", "licenseurl", "collection", "sound"],
                     "rows": 8,
                     "output": "json",
                 },
@@ -248,10 +252,10 @@ def fetch_claim_free_clips(
                 title = str(doc.get("title", ident))[:80]
                 lic_url = str(doc.get("licenseurl", ""))
                 creator = str(doc.get("creator", "Internet Archive Creator"))[:50]
-                if not ident or ("/by/" not in lic_url and "publicdomain" not in lic_url):
+                if not re.fullmatch(r"[\w-]+", ident) or not re.fullmatch(
+                        r"https?://creativecommons\.org/publicdomain/(?:zero|mark)/1\.0/?", lic_url):
                     continue
-                # Never allow non-derivative / non-commercial ambiguous restriction mixes if ND/SA unclear, prefer CC0 / CC-BY / PD
-                if "by-nd" in lic_url.lower() or "by-nc" in lic_url.lower():
+                if "prelinger" not in doc.get("collection", []) or str(doc.get("sound", "")).lower() != "silent":
                     continue
                 align = score_clip_alignment(query, title)
                 if align < min_alignment:
@@ -312,7 +316,7 @@ def _synthesize_skit_dialogue(
     ffmpeg: str,
     fps: int,
 ) -> tuple[Path, list[TimedBeat], float]:
-    """Synthesize multi-character BB-style comedy dialogue seamlessly with zero claims."""
+    """Synthesize original dialogue with timed captions."""
     wavs: list[Path] = []
     all_beats: list[TimedBeat] = []
     offset_sec = 0.0
@@ -358,7 +362,7 @@ def _synthesize_skit_dialogue(
 
 
 class ClipFarmGenerator:
-    """Generates original commentary & BB-style multi-character skits for claim-free clip farming."""
+    """Generate original commentary and multi-character sketches."""
 
     def __init__(self, settings: Settings, db: HistoryDB, logger: logging.Logger) -> None:
         self.settings = settings
@@ -367,6 +371,12 @@ class ClipFarmGenerator:
 
     def generate_package(self, run_id: str, video_format: str = "clip_short") -> dict[str, Any]:
         is_long = video_format == "clip_long"
+        from src.creator_clips import next_cut
+        reviewed = next_cut(self.settings, self.db, is_long, self.logger)
+        if reviewed:
+            self.db.reserve_episode(run_id, reviewed)
+            self.logger.info("Reserved reviewed %s '%s'", video_format, reviewed["title"])
+            return reviewed
         with self.db._connect() as conn:
             ep_idx = conn.execute("SELECT count(*) FROM episodes").fetchone()[0]
         recent_topics = list(self.db.get_recent_topics(limit=35))
@@ -404,7 +414,7 @@ class ClipFarmGenerator:
 Theme: {theme_label}
 Visual backdrop search words (keep clip_query strictly aligned to what appears in the skit): {clip_query}
 Retention & Growth: Open immediately on a relatable punchline/contradiction, build rapid comedic escalation, and end on a short callback to the opening joke. Omit channel plugs.
-Strict safety: Zero profanity, zero real politicians/celebrities, 100% original relatable comedy so there is zero copyright risk.
+Use original dialogue and fictional characters. No profanity, real celebrities or copied catchphrases.
 Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
@@ -436,9 +446,15 @@ Do NOT repeat or loosely copy any of these topics:
 {avoid}
 Return JSON strictly matching schema."""
 
+            schema["additionalProperties"] = False
+            if use_comedy_skit:
+                schema["properties"]["dialogue"]["items"]["additionalProperties"] = False
             payload = {
                 "model": self.settings.ollama_model,
-                "system": "You write viral, claim-free original comedy skits and commentary voiceovers. Output strictly valid JSON.",
+                "system": ("Write original comedy and commentary. Each narration or dialogue line must be a "
+                           "spoken sentence. End at the payoff. Keep hashtags in their own field. Never include "
+                           "URLs, music or video details, file names, credits, IDs, durations or production notes. "
+                           "Return only the requested JSON."),
                 "prompt": prompt,
                 "stream": False,
                 "format": schema,
@@ -448,6 +464,8 @@ Return JSON strictly matching schema."""
             data = generate_ollama(self.settings, payload, self.logger, f"Generating {video_format} script")
             try:
                 pkg = _extract_json_object(data["response"])
+                # Only the local review queue may reference creator footage.
+                pkg.pop("creator_cut", None)
             except (ValueError, json.JSONDecodeError) as exc:
                 self.logger.warning("Clip-farm JSON parse failed on attempt %d (%s); rotating theme...", attempt + 1, exc)
                 continue
@@ -585,6 +603,9 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
     is_long = package.get("format") == "16:9"
     w, h = (1920, 1080) if is_long else (1080, 1920)
     validate_pre_render_package(package, w, h)
+    if package.get("creator_cut"):
+        from src.creator_clips import render_cut
+        return render_cut(package, output_path, settings)
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -628,9 +649,7 @@ def render_clip_farm(package: dict[str, Any], output_path: Path, settings: Setti
                     root=root,
                     is_long=is_long,
                 )
-                credits = "\n".join(c.credit for c in clips)
-                if credits:
-                    package["description"] = f"{package.get('description', '').strip()}\n\nClaim-free video sources:\n{credits}"
+                package["media_sources"] = [c.credit for c in clips]
                 return output
             except Exception as exc:
                 logging.getLogger("auto_vid_gen").warning("Clip-farm assembly skipped by guardrail (%s); falling back cleanly", exc)

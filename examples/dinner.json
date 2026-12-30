@@ -1,0 +1,47 @@
+{
+  "approved": false,
+  "rights": "public-domain",
+  "commercial_edits_without_links": true,
+  "evidence": "https://commons.wikimedia.org/wiki/File:From_Hand_to_Mouth_(1919).webm",
+  "file": "hand-to-mouth-1919.webm",
+  "sha256": "98224626aa0559c8e73f44a2298191f596bc1baff12bb98ab96e168897a69988",
+  "creator": "Hal Roach",
+  "source_title": "From Hand to Mouth (1919)",
+  "label": "HAROLD LLOYD    /    1919",
+  "title": "Dinner Through a Window",
+  "topic": "Harold Lloyd's imaginary dinner through a restaurant window",
+  "description": "Watch where Harold Lloyd looks. A cut from a plate to a face turns an empty pavement into a dining room in Hal Roach’s silent comedy From Hand to Mouth (1919).",
+  "format": "9:16",
+  "narration": "How do you film a dinner when your star can't afford to eat? Watch Harold Lloyd's eyes. First, he spots the food. Then we cut to a man taking a bite. So who do you expect to take the next one? Harold, right? He even tucks in a napkin. That's the trick. By cutting between the diners and Harold, the movie gives him a seat at their table. Now watch what happens when we finally pull back. He's on the pavement. And apparently, he's got a reservation for two.",
+  "cuts": [
+    [
+      104.75,
+      110.95
+    ],
+    [
+      113.45,
+      119.9
+    ],
+    [
+      121.25,
+      125.6
+    ],
+    [
+      130.75,
+      133.35
+    ],
+    [
+      137.65,
+      141.25
+    ],
+    [
+      149.85,
+      155.9
+    ],
+    [
+      160.85,
+      163
+    ]
+  ],
+  "crop_width": 1220
+}

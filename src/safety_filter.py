@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from src.public_copy import spoken_issue
+
 
 class SafetyPolicyError(ValueError):
     """Raised when scraped content or generated scripts violate legal/safety guardrails."""
@@ -104,6 +106,9 @@ def validate_package_safety(
     source_facts: list[str] | None = None,
 ) -> None:
     """Enforce zero-controversy, zero-defamation, and original-phrasing rules before publish."""
+    issue = spoken_issue(package)
+    if issue:
+        raise SafetyPolicyError(issue)
     parts = [
         str(package.get("topic", "")),
         str(package.get("title", "")),

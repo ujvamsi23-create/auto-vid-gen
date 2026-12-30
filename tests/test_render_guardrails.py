@@ -108,21 +108,24 @@ class TestRenderGuardrails(unittest.TestCase):
                         "response": {
                             "docs": [
                                 {"identifier": "bad_nc", "title": "Vintage Aviation Wind Tunnel", "licenseurl": "https://creativecommons.org/licenses/by-nc/4.0/"},
+                                {"identifier": "silent_pd", "title": "Vintage Aviation Flight Test", "creator": "Prelinger",
+                                 "collection": ["prelinger"], "sound": "Silent", "licenseurl": "https://creativecommons.org/publicdomain/mark/1.0/"},
                                 {"identifier": "good_ccby", "title": "Vintage Aviation Flight Test", "creator": "Prelinger", "licenseurl": "https://creativecommons.org/licenses/by/4.0/"},
                             ]
                         }
                     }
-                elif "archive.org/metadata/good_ccby" in url:
+                elif "archive.org/metadata/silent_pd" in url:
                     resp.json.return_value = {"result": [{"name": "flight.mp4", "size": 150000}]}
                 else:
                     resp.content = b"0" * 120000
                 return resp
 
-            with mock.patch("src.clip_farmer.requests.get", side_effect=fake_get):
+            with mock.patch("src.clip_farmer.requests.get", side_effect=fake_get) as mock_get:
                 clips = fetch_claim_free_clips("vintage aviation flight", Path(tmp), max_clips=3, min_alignment=0.25)
             self.assertEqual(len(clips), 1)
             self.assertEqual(clips[0].title, "Vintage Aviation Flight Test")
-            self.assertIn("archive.org/details/good_ccby", clips[0].credit)
+            self.assertIn("archive.org/details/silent_pd", clips[0].credit)
+            self.assertFalse(any("good_ccby" in c.args[0] for c in mock_get.call_args_list))
 
     def test_audit_rendered_video_rejects_bad_dimensions_or_silence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

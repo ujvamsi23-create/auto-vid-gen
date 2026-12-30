@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from src.public_copy import clean_description, publication_issue, public_tags
 if TYPE_CHECKING:
     from src.config import Settings
 
@@ -51,6 +52,9 @@ class Uploader:
 
     def upload_youtube_short(self, video_path: Path, package: dict[str, Any], mark_sending: Callable[[], None] = lambda: None) -> str:
         """Upload a documentary or a Short to YouTube."""
+        issue = publication_issue(package)
+        if issue:
+            raise ValueError(issue)
         if not (
             self.settings.youtube_client_id
             and self.settings.youtube_client_secret
@@ -80,25 +84,21 @@ class Uploader:
             title = raw_title[:95]
         else:
             title = raw_title if "#shorts" in raw_title.lower() else f"{raw_title[:87]} #shorts"
-        hashtags = " ".join(str(t) for t in package.get("hashtags", ["#documentary" if is_longform else "#shorts"]))
-        cta = re.sub(r"[<>]", "", str(getattr(self.settings, "monetization_cta", "") or "").strip())
+        hashtags = " ".join(public_tags(package.get("hashtags", ["#documentary" if is_longform else "#shorts"])))
+        cta = re.sub(r"[<>]", "", clean_description(getattr(self.settings, "monetization_cta", "")))
         cta_block = f"\n\n{cta}" if cta else ""
         chapters_block = ""
         if package.get("chapter_timestamps"):
             chapters_block = "\n\nChapters:\n" + "\n".join(str(ts) for ts in package["chapter_timestamps"])
-        source_block = ""
-        if package.get("source_url"):
-            source_block = f"\n\nPrimary Public Source ({package.get('source_name', 'Public Data')}): {package['source_url']}"
-        raw_desc = re.sub(r"[<>]", "", str(package["description"]).strip())
+        raw_desc = re.sub(r"[<>]", "", clean_description(package["description"]))
         description = (
             f"{raw_desc}"
             f"{chapters_block}"
-            f"{source_block}"
             f"{cta_block}\n\n"
             "This video includes AI-assisted production and synthetic narration.\n\n"
             f"{hashtags}"
         )
-        tags = [str(t).lstrip("#") for t in package.get("hashtags", ["shorts"])]
+        tags = [t.lstrip("#") for t in hashtags.split()]
         genre = str(package.get("genre", "")).lower()
         category_id = "25" if (is_longform and genre in {"geopolitics", "current_affairs"}) else ("27" if is_longform else "24")
 
@@ -158,10 +158,13 @@ class Uploader:
             raise ValueError("Check Instagram credentials and Graph version")
         graph = f"https://graph.facebook.com/{version}"
         auth = {"Authorization": f"Bearer {token}"}
-        cta = str(getattr(self.settings, "monetization_cta", "") or "").strip()
+        issue = publication_issue(package)
+        if issue:
+            raise ValueError(issue)
+        cta = clean_description(getattr(self.settings, "monetization_cta", ""))
         cta_block = f"\n\n{cta}" if cta else ""
-        caption = f"{package['title']}\nAI-generated visuals and narration.\n\n{package['description']}{cta_block}\n\n"
-        caption += " ".join(package.get("hashtags", [])[:5])
+        caption = f"{package['title']}\nAI-generated visuals and narration.\n\n{clean_description(package['description'])}{cta_block}\n\n"
+        caption += " ".join(public_tags(package.get("hashtags", []))[:5])
         fields = {"media_type": "REELS", "caption": caption[:2200], "share_to_feed": "true"}
         if hosted:
             if urlsplit(hosted).scheme != "https" or not urlsplit(hosted).hostname:
@@ -243,6 +246,10 @@ class Uploader:
         targets = (("youtube", self.settings.enable_youtube_upload, self.upload_youtube_short),
                    ("instagram", self.settings.enable_instagram_upload and not is_longform, self.upload_instagram_reel))
         if not any(enabled for _, enabled, _ in targets):
+            return report
+        issue = publication_issue(package)
+        if issue:
+            report.errors.append(issue)
             return report
         with video_path.open("rb") as video:
             digest = hashlib.sha256()

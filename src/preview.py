@@ -401,9 +401,7 @@ def render(story, output, *, prepared_audio=None):
                         root=root,
                         is_long=False,
                     )
-                    credits = "\n".join(c.credit for c in clips)
-                    if credits and isinstance(story, dict) and "Claim-free video sources:" not in str(story.get("description", "")):
-                        story["description"] = f"{str(story.get('description', '')).strip()}\n\nClaim-free video sources:\n{credits}".strip()
+                    story["media_sources"] = [c.credit for c in clips]
                     return output
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     logging.getLogger("auto_vid_gen").warning("Clip assembly unavailable (%s)", type(exc).__name__)
