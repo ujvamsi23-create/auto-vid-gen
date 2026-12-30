@@ -25,8 +25,11 @@ def _digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _validate_spec(spec, root):
-    if spec.get("approved") is not True or spec.get("rights") not in {
+def _validate_spec(spec, root, *, automatic=False):
+    if automatic:
+        from src.auto_comedy import validate_license
+        validate_license(spec, root)
+    elif spec.get("approved") is not True or spec.get("rights") not in {
         "public-domain", "CC0", "owned", "written-permission"
     }:
         raise ValueError("Missing clearance for this cut")
@@ -71,7 +74,7 @@ def source_file(root, spec):
 
 
 def next_cut(settings, db, is_long, logger=None):
-    """Only the local approved directory can nominate source files. Never follow model URLs."""
+    """Prefer reviewed records. Only the dedicated provider may source new comedy footage."""
     root = settings.data_dir / "creator_clips"
     fmt = "16:9" if is_long else "9:16"
     choices = []
@@ -99,6 +102,9 @@ def next_cut(settings, db, is_long, logger=None):
                 "is_clip_farm": True, "mode": "creator_commentary", "genre": "comedy",
                 "hashtags": ["#Comedy", "#FilmAnalysis"] + ([] if is_long else ["#Shorts"]),
                 "media_sources": [spec["evidence"]], "creator_cut": spec}
+    if not is_long and (root / "automatic.enabled").is_file():
+        from src.auto_comedy import next_automatic
+        return next_automatic(settings, db, logger)
     return None
 
 
@@ -107,7 +113,7 @@ def _time(t):
     return f"{n//360000}:{(n//6000)%60:02d}:{(n//100)%60:02d}.{n%100:02d}"
 
 
-def _subtitles(path, spec, beats, seconds, w, h):
+def _subtitles(path, spec, beats, seconds, w, h, *, picture=None):
     """Separate the film print, headlines and timed captions in the vertical edition."""
     short = h > w
     def event(start, end, x, y, size, content, face="Segoe UI Bold", color="F6FAFF", outline=0):
@@ -130,7 +136,9 @@ Style: Base,Segoe UI,72,&H00FFFFFF,&H00FFFFFF,&H00121110,&H00000000,0,0,0,0,100,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    if short:
+    if short and spec.get("rights") == "mixkit-free":
+        ass += event(0, min(2.8, seconds), 510, 186, 88, spec["title"], outline=5)
+    elif short:
         ass += event(0, seconds, 540, 221, 40, spec["label"], color="82D5FF")
         ass += event(0, seconds, 540, 316, 86, spec["title"], face="Georgia Bold")
     else:
@@ -138,6 +146,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     from src.documentary import caption_lines
     rows = caption_lines(beats, spec["narration"], 0, 30)
     for i, (frame, line) in enumerate(rows):
+        if picture is not None and picture < seconds and frame >= round(picture*30):
+            from src.auto_comedy import punchline_card
+            ass += punchline_card(rows[i:], seconds, _time)
+            break
         end = rows[i+1][0]/30 if i+1 < len(rows) else seconds
         words = line.split()
         if short and len(line) > 19 and len(words) > 1:
@@ -162,7 +174,8 @@ def render_cut(package, output, settings, *, speech=None):
 
     root = settings.data_dir / "creator_clips"
     spec = package["creator_cut"]
-    _validate_spec(spec, root)
+    automatic = package.get("mode") == "auto_comedy"
+    _validate_spec(spec, root, automatic=automatic)
     if any(package[k] != spec[k] for k in ("narration", "format", "topic", "title")):
         raise ValueError("Creator cut differs from the approved script")
     source = source_file(root, spec)
@@ -185,11 +198,19 @@ def render_cut(package, output, settings, *, speech=None):
         voice, beats, seconds = (speech or synthesize_continuous_speech)(
             full_text=package["narration"], root=tmp, ffmpeg=ff, voice="en-US-AvaMultilingualNeural",
             rate="+0%", fps=30, words_per_beat=4)
-        speed = seconds / used
+        picture = seconds
+        if automatic:
+            from src.auto_comedy import picture_duration, timeline
+            edits = spec["cuts"] = timeline(spec["duration"], seconds)
+            start, end = edits[0][0], edits[-1][1]
+            used = sum(b-a for a,b in edits)
+            _validate_spec(spec, root, automatic=True)
+            picture = picture_duration(beats, spec["narration"], seconds, used)
+        speed = picture / used
         if not .70 <= speed <= 1.30:
             raise ValueError("Re-time the reviewed cuts to fit the narration")
         bed = prepare_background_music(seconds, "comedy", tmp, ff, settings.base_dir)
-        _subtitles(tmp / "titles.ass", spec, beats, seconds, w, h)
+        _subtitles(tmp / "titles.ass", spec, beats, seconds, w, h, picture=picture)
         keep = "+".join(f"gte(t,{a-start:.4f})*lt(t,{b-start:.4f})" for a,b in edits)
         crop = int(spec.get("crop_width", sw))
         if not 1080 <= crop <= sw:
@@ -199,6 +220,9 @@ def render_cut(package, output, settings, *, speech=None):
             "fps=30", f"crop={crop}:ih", f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2",
             "setsar=1", f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2-60:color=0x151618" if short and crop>=sh else
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x151618",
+            *(["drawbox=x=0:y=1370:w=iw:h=250:color=black@0.62:t=fill"]
+              if automatic and sh > sw else []),
+            *([f"tpad=stop_mode=clone:stop_duration={seconds-picture+.15:.4f}"] if picture < seconds else []),
             "ass=titles.ass", "tpad=stop_mode=clone:stop_duration=0.12",
         ]
         target = tmp / "cut.mp4"
@@ -209,7 +233,8 @@ def render_cut(package, output, settings, *, speech=None):
                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "4", "-preset", "veryfast",
                "-crf", "16", "-g", "60", "-c:a", "aac", "-b:a", "224k", "-ac", "2", "-ar", "48000",
                "-movflags", "+faststart", "-t", f"{seconds:.4f}", str(target)]
-        subprocess.run(cmd, cwd=tmp, check=True, timeout=max(240, 15*seconds), **hidden_subprocess_kwargs())
+        subprocess.run(cmd, cwd=tmp, check=True, timeout=max(480 if automatic else 240, 15*seconds),
+                       **hidden_subprocess_kwargs())
         audit_rendered_video(target, w, h, ff, min_duration_sec=seconds-.2)
         target.replace(output)
     return output
