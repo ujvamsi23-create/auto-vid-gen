@@ -10,6 +10,9 @@ kokoro>=0.9.4
 soundfile>=0.12.1
 numpy>=1.26.4,<2.3.0
 faster-whisper>=1.1.0
+av>=14.0
+rapidocr>=3.3,<4
+onnxruntime>=1.18
 
 # Local Diffusers & Quantization (install CUDA-matched PyTorch via setup.sh)
 torch>=2.5.0

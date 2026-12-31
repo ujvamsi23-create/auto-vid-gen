@@ -178,6 +178,11 @@ def editorial_issue(package: dict[str, Any]) -> str:
     issue = publication_issue(package)
     if issue:
         return issue
+    if package.get("mode") == "original_comedy":
+        from src.original_comedy import release_issue
+        issue = release_issue(package)
+        if issue:
+            return issue
     if package.get("visual_review"):
         return str(package["visual_review"])
     if package.get("subject") and not package.get("source_url") and package.get("genre") != "sci-fi":

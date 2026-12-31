@@ -53,6 +53,10 @@ class Uploader:
     def upload_youtube_short(self, video_path: Path, package: dict[str, Any], mark_sending: Callable[[], None] = lambda: None) -> str:
         """Upload a documentary or a Short to YouTube."""
         issue = publication_issue(package)
+        original = package.get("mode") == "original_comedy"
+        if not issue and original:
+            from src.original_comedy import release_issue
+            issue = release_issue(package, video_path, self.settings.data_dir)
         if issue:
             raise ValueError(issue)
         if not (
@@ -91,16 +95,19 @@ class Uploader:
         if package.get("chapter_timestamps"):
             chapters_block = "\n\nChapters:\n" + "\n".join(str(ts) for ts in package["chapter_timestamps"])
         raw_desc = re.sub(r"[<>]", "", clean_description(package["description"]))
+        disclosure = "" if original else "This video includes AI-assisted production and synthetic narration.\n\n"
         description = (
             f"{raw_desc}"
             f"{chapters_block}"
             f"{cta_block}\n\n"
-            "This video includes AI-assisted production and synthetic narration.\n\n"
+            f"{disclosure}"
             f"{hashtags}"
         )
         tags = [t.lstrip("#") for t in hashtags.split()]
         genre = str(package.get("genre", "")).lower()
         category_id = "25" if (is_longform and genre in {"geopolitics", "current_affairs"}) else ("27" if is_longform else "24")
+        if original:
+            category_id = "23"
 
         body = {
             "snippet": {
@@ -112,7 +119,7 @@ class Uploader:
             "status": {
                 "privacyStatus": self.settings.youtube_privacy_status,
                 "selfDeclaredMadeForKids": False,
-                "containsSyntheticMedia": True,
+                "containsSyntheticMedia": not original,
             },
         }
 
@@ -244,7 +251,8 @@ class Uploader:
         report = PublishReport(errors=[])
         is_longform = package.get("format") == "16:9" or bool(package.get("chapters"))
         targets = (("youtube", self.settings.enable_youtube_upload, self.upload_youtube_short),
-                   ("instagram", self.settings.enable_instagram_upload and not is_longform, self.upload_instagram_reel))
+                   ("instagram", self.settings.enable_instagram_upload and not is_longform
+                    and package.get("mode") != "original_comedy", self.upload_instagram_reel))
         if not any(enabled for _, enabled, _ in targets):
             return report
         issue = publication_issue(package)

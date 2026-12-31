@@ -141,6 +141,16 @@ class PipelineRunner:
                     return render_longform(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
 
                 final_mp4 = step_longform_render()
+            elif (self.video_format in {"clip_short", "clip_long"} and
+                  (self.settings.data_dir / "creator_clips" / "original.enabled").is_file()):
+                from src.original_comedy import prepare
+                final_mp4 = self.settings.output_dir / f"{run_id}.mp4"
+                package = prepare(self.settings, self.db, self.video_format, final_mp4, self.logger)
+                if package is None:
+                    self.logger.info("No cleared original recording for %s. Skipping this slot.", self.video_format)
+                    run_succeeded = True
+                    return 0
+                self.db.reserve_episode(run_id, package)
             elif self.video_format in {"clip_short", "clip_long"}:
                 package = self.clip_farmer.generate_package(run_id, video_format=self.video_format)
                 final_mp4 = render_clip_farm(package, self.settings.output_dir / f"{run_id}.mp4", self.settings)
