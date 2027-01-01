@@ -4,6 +4,8 @@ The original-recording worker reads public metadata for 16 channels and checks t
 
 ## Read-only fallback
 
+On Windows, open [Connect YouTube Reader.cmd](Connect%20YouTube%20Reader.cmd) from this folder. Complete Google's consent in the browser within 30 minutes. The helper verifies public channel access before saving the new connection. This is separate from renewing uploads.
+
 Run `python -m scripts.connect_youtube_reader` on the machine running the worker. The browser asks for read-only YouTube access. Google calls that permission “View your YouTube account.” The reader only requests public metadata. It uses a separate local refresh token in the ignored data directory. Do not share that file or commit it. The uploader continues using its own credentials. An existing YouTube Data API key in `YOUTUBE_DATA_API_KEY` also works.
 
 With a reader connection, the worker obtains channel uploads and checks public video statistics through the [YouTube Data API](https://developers.google.com/youtube/v3/docs/playlistItems/list). It also searches recent Creative Commons comedy and public-domain leads, including video references from archive records. Each candidate still needs a verified downloadable original, explicit free video and audio clearance and the checks in [CREATOR_CLIPS.md](CREATOR_CLIPS.md). Only the licensed master can be downloaded. YouTube view counts apply to the corresponding post only.

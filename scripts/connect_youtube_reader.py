@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.transport.requests import AuthorizedSession
 
 from src.config import get_settings
 
@@ -25,11 +26,19 @@ def connect():
     flow = InstalledAppFlow.from_client_config(config, scopes=[READ], autogenerate_code_verifier=True)
     print("Starting separate YouTube read-only consent in the default browser.", flush=True)
     creds = flow.run_local_server(
-        host="localhost", port=0, open_browser=True, timeout_seconds=600,
+        host="localhost", port=0, open_browser=True, timeout_seconds=1800,
         authorization_prompt_message=None, prompt="consent", access_type="offline",
         success_message="Google sign-in returned. You can close this tab. Codex will verify the read-only connection.")
     if not creds.refresh_token or set(creds.granted_scopes or creds.scopes or []) != {READ}:
         raise RuntimeError("Missing read-only consent")
+    # Confirm a public channel lookup before changing the reader's saved token.
+    from src.youtube_reader import _items
+    from src.comedy_sources import CHANNELS
+    channel = next(iter(CHANNELS))
+    with AuthorizedSession(creds) as session:
+        items = _items(session, "channels", part="id", id=channel, fields="items(id)")
+        if not any(item.get("id") == channel for item in items):
+            raise RuntimeError("YouTube metadata verification failed")
     root = settings.data_dir / "creator_clips"
     root.mkdir(parents=True, exist_ok=True)
     target = root / ".youtube-reader-token"

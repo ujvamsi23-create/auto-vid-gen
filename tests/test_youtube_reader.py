@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from src import original_sources as source
 from src import youtube_reader as reader
+from scripts import connect_youtube_reader as consent
 
 
 CHANNEL = next(iter(source.CREATORS))
@@ -29,6 +30,25 @@ def result(*items):
 
 
 class Api(unittest.TestCase):
+    def test_reader_consent_verifies_access_before_writing(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(consent, "get_settings") as cfg, \
+             patch.object(consent.InstalledAppFlow, "from_client_config") as flow, \
+             patch.object(consent, "AuthorizedSession") as session:
+            cfg.return_value.data_dir = Path(td)
+            creds = flow.return_value.run_local_server.return_value
+            creds.granted_scopes = [reader.READ]
+            creds.refresh_token = "test-reader"
+            get = session.return_value.__enter__.return_value.get
+            get.return_value = Mock(status_code=403)
+            target = Path(td) / "creator_clips" / ".youtube-reader-token"
+            with self.assertRaises(ValueError):
+                consent.connect()
+            self.assertFalse(target.exists())
+            get.return_value = result({"id": CHANNEL})
+            consent.connect()
+            self.assertEqual(target.read_text(), "test-reader")
+            self.assertEqual(flow.call_args.kwargs["scopes"], [reader.READ])
+
     def test_verify_channel_before_associating_counts(self):
         for owner, views, privacy, expected in [(CHANNEL, 140000, "public", 1),
                 ("someone-else", 140000, "public", 0), (CHANNEL, 140000, "private", 0),
