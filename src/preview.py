@@ -376,18 +376,25 @@ def render(story, output, *, prepared_audio=None):
 
         if not is_worked:
             from src.film import try_photo_story
-            if try_photo_story(story, root, timed_beats, voice_wav, bgm_wav, total_dur, output):
-                return output
+            try:
+                if try_photo_story(story, root, timed_beats, voice_wav, bgm_wav, total_dur, output):
+                    return output
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                logging.getLogger("auto_vid_gen").warning("Photo sequence unavailable (%s)", type(exc).__name__)
 
         # For regular Shorts (non-diagram), prefer real claim-free NASA/Wikimedia video clips when enabled!
         if not is_worked and prepared_audio is None and os.getenv("ENABLE_CLIP_FARM", "true").strip().lower() not in {"0", "false", "no", "off"}:
             from src.clip_farmer import assemble_kinetic_clip_video, fetch_claim_free_clips
 
-            clips = fetch_claim_free_clips(
-                story.get("subject") or f"{story.get('topic', '')} {story.get('title', '')}",
-                root / "clips",
-                max_clips=4,
-            )
+            try:
+                clips = fetch_claim_free_clips(
+                    story.get("subject") or f"{story.get('topic', '')} {story.get('title', '')}",
+                    root / "clips",
+                    max_clips=4,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                logging.getLogger("auto_vid_gen").warning("Footage search unavailable (%s)", type(exc).__name__)
+                clips = []
             if clips:
                 try:
                     assemble_kinetic_clip_video(
@@ -407,7 +414,16 @@ def render(story, output, *, prepared_audio=None):
                     logging.getLogger("auto_vid_gen").warning("Clip assembly unavailable (%s)", type(exc).__name__)
 
         if not is_worked:
-            story["visual_review"] = "No matching Full HD footage or photographic sequence"
+            # Stock coverage is optional for illustrated explainers. Recheck the
+            # complete render before the ordinary release checks run in main.
+            from src.illustrated_shorts import MISSING, render_illustration
+            try:
+                if render_illustration(story, timed_beats, total_dur, voice_wav, output,
+                                       ffmpeg, music=bgm_wav):
+                    return output
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                logging.getLogger("auto_vid_gen").warning("Illustration unavailable (%s)", type(exc).__name__)
+            story["visual_review"] = story.get("visual_review") or MISSING
         # Keep the graphics pass for a local preview only when subject coverage is missing.
         total_frames = max(1, sum(b.frame_count for b in timed_beats))
         gl_stream: tuple[bytes, object] | None = None
