@@ -179,7 +179,7 @@ def _eligible(row):
     sources._clean(row["title"])
     sources._clean(row["creator"])
     if row.get("channel"):
-        return (row["creator"] == sources.CREATORS.get(row["channel"]) and
+        return (sources.identified(row) and
                 sources._linked(row) == row and bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", row["video_id"])))
     if row["provider"] != "peertube" or not re.fullmatch(sources.UUID, row["video_id"]):
         return False

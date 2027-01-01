@@ -5,16 +5,24 @@ import html
 import json
 import re
 import time
+import os
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, unquote, urlsplit
 
+from src import youtube_reader
 from src.comedy_sources import CHANNELS, MIN_VIEWS, SEARCH, WINDOW, _read, _recent, save
 from src.public_copy import has_production_text
 
 CREATORS = {**CHANNELS, "UCNyeSfUfffmJXwA2_tmNG9A": "The Screen Patti",
-            "UC7sRFTKIbH4NNpFXmpUAWuA": "Be YouNick"}
+            "UC7sRFTKIbH4NNpFXmpUAWuA": "Be YouNick",
+            "UCKnZHF24IV9PT0cdSdHoWug": "Anubhav Singh Bassi",
+            "UC0rE2qq81of4fojo-KhO5rg": "Tanmay Bhat",
+            "UCfLuT3JwLx8rvHjHfTymekw": "Triggered Insaan",
+            "UCkS7Vxu4PjM99w0Is6idjcg": "Zakir Khan",
+            "UC7IMq6lLHbptAnSucW1pClA": "FilterCopy",
+            "UCYLS9TSah19IsB8yyUpiDzg": "Jordindian"}
 CC0 = "https://creativecommons.org/publicdomain/zero/1.0/"
 ARCHIVE = "https://archive.org"
 COMMONS = "https://commons.wikimedia.org"
@@ -65,7 +73,11 @@ def _feed(channel, now):
     if b"<!DOCTYPE" in xml.upper():
         raise ValueError("Invalid feed")
     rows = []
-    for entry in ET.fromstring(xml).findall("{*}entry"):
+    doc = ET.fromstring(xml)
+    # The feed header can omit UC. Entry identities below still have to match in full.
+    if doc.tag.split("}")[-1] != "feed" or doc.findtext("{*}channelId") not in {channel, channel[2:]}:
+        raise ValueError("Missing channel identity")
+    for entry in doc.findall("{*}entry"):
         stats = entry.find(".//{*}statistics")
         if stats is None or entry.findtext("{*}channelId") != channel:
             continue
@@ -99,6 +111,17 @@ def _linked(row):
     if len(set(matches)) != 1:
         return None
     return {**row, "provider": matches[0][0], "master": matches[0][1], "title": _clean(row["title"])}
+
+
+def identified(row):
+    """Match a known account or an independently located public upload with a named creator."""
+    channel = row.get("channel")
+    if channel in CREATORS:
+        return row["creator"] == CREATORS[channel]
+    return bool(row.get("discovery") == "public_search" and
+                re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel or "") and
+                row["creator"].casefold() not in {c.casefold() for c in CREATORS.values()} and
+                _clean(row["creator"]) == row["creator"])
 
 
 def _cc0(url):
@@ -139,6 +162,12 @@ def _commons(name, row):
     return file["url"], int(file["size"])
 
 
+def _comedy_entry(video):
+    return (video.get("category", {}).get("id") == 9 or bool(
+        re.search(r"\b(?:funny|comedy|comic skit|prank|standup|stand-up|हास्य|कॉमेडी)\b",
+                  str(video.get("name", "")) + " " + " ".join(video.get("tags") or []), re.I)))
+
+
 def _peer_record(key):
     host, ident = key.split("/")
     if host not in PEERS or not re.fullmatch(UUID, ident):
@@ -147,7 +176,7 @@ def _peer_record(key):
     v = json.loads(_read(origin + "/api/v1/videos/" + ident))
     if (v["uuid"] != ident or v["account"]["host"] != host or v.get("isLocal") is not True
             or v.get("nsfw") is not False or v.get("isLive") or v.get("downloadEnabled") is not True
-            or v["category"]["id"] != 9 or v["licence"]["id"] != 7 or v["privacy"]["id"] != 1
+            or not _comedy_entry(v) or v["licence"]["id"] != 7 or v["privacy"]["id"] != 1
             or v.get("commercialContent") or v.get("blacklisted")):
         raise ValueError("Unconfirmed PeerTube release")
     return v
@@ -176,8 +205,7 @@ def _peer(key, row):
 
 def resolve(row):
     if row.get("channel"):
-        if (row.get("channel") not in CREATORS or _linked(row) != row
-                or CREATORS[row["channel"]] != row["creator"]):
+        if not identified(row) or _linked(row) != row:
             raise ValueError("No matching creator release")
     elif row["provider"] != "peertube" or not release(row["declaration"]):
         raise ValueError("Unverified source")
@@ -189,10 +217,21 @@ def resolve(row):
 
 def _peer_search(now):
     since = (now - timedelta(days=WINDOW)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    data = json.loads(_read(SEARCH, params={"categoryOneOf": 9, "licenceOneOf": 7, "nsfw": "false",
-                                           "count": 100, "startDate": since, "sort": "-views"}))
-    rows = [x for x in data["data"] if x.get("nsfw") is False and x["licence"]["id"] == 7
-            and x["category"]["id"] == 9 and _recent(x["publishedAt"], now)]
+    unique, failures = {}, []
+    queries = [{"categoryOneOf": 9}, {"search": "funny"}, {"search": "prank"}, {"search": "comedy"}]
+    for q in queries:
+        try:
+            data = json.loads(_read(SEARCH, params={**q, "licenceOneOf": 7, "nsfw": "false",
+                                                   "count": 100, "startDate": since, "sort": "-views"}))
+            for x in data["data"]:
+                if (x.get("nsfw") is False and x["licence"]["id"] == 7 and _comedy_entry(x)
+                        and _recent(x["publishedAt"], now)):
+                    unique[(x["account"]["host"], x["uuid"])] = x
+        except (ValueError, TypeError, KeyError, OSError):
+            failures.append(q)
+    if len(failures) == len(queries):
+        raise ValueError("No PeerTube search results available")
+    rows = list(unique.values())
     leads = []
     for x in rows:
         if x["views"] < MIN_VIEWS or x["account"]["host"] not in PEERS:
@@ -208,59 +247,141 @@ def _peer_search(now):
                               declaration=v["description"], views=v["views"]))
         except (KeyError, ValueError, TypeError):
             continue
-    return {"count": len(rows), "highest_views": max([x["views"] for x in rows] or [0])}, leads
+    return {"count": len(rows), "highest_views": max([x["views"] for x in rows] or [0]),
+            "failed_queries": failures}, leads
 
 
 def _archive_search(now):
     dates = f"[{(now-timedelta(days=WINDOW)):%Y-%m-%d} TO {now:%Y-%m-%d}]"
     data = json.loads(_read(ARCHIVE + "/advancedsearch.php", params={
         "q": "mediatype:movies AND (subject:comedy OR subject:funny OR subject:humor OR "
-             "subject:prank OR subject:standup) AND licenseurl:*publicdomain*zero* AND date:" + dates,
-        "fl[]": ["identifier", "downloads"], "sort[]": "downloads desc", "rows": 50, "output": "json"}))
+             "subject:prank OR subject:standup OR subject:skit OR title:funny OR title:comedy OR "
+             "title:कॉमेडी OR title:हास्य) AND licenseurl:*publicdomain*zero* AND date:" + dates,
+        "fl[]": ["identifier", "downloads", "source", "description"],
+        "sort[]": "downloads desc", "rows": 100, "output": "json"}))
     r = data["response"]
     # Archive downloads are not video views. An authoritative creator link supplies the latter.
-    return {"count": r["numFound"], "highest_downloads": max([v.get("downloads", 0) for v in r["docs"]] or [0])}
+    refs = {ident for doc in r["docs"] for ident in re.findall(
+        r"https?://(?:www\.)?(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/))([-\w]{11})\b",
+        str(doc.get("source", "")) + " " + str(doc.get("description", "")), re.ASCII)}
+    return {"count": r["numFound"], "highest_downloads": max([v.get("downloads", 0) for v in r["docs"]] or [0]),
+            "lookups": sorted(refs)[:50]}
+
+
+def _append_candidates(report, result, *, public=False):
+    known = {v["video_id"] for v in report["eligible"]}
+    for row in result:
+        if row["video_id"] in known:
+            continue
+        if public:
+            row = {**row, "discovery": "public_search"}
+        try:
+            candidate = _linked(row)
+            if candidate and identified(candidate):
+                report["eligible"].append(candidate)
+                known.add(candidate["video_id"])
+        except (KeyError, ValueError, TypeError):
+            continue
+
+
+def _cached(path):
+    if path.is_file():
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("version") == 2:
+                return doc
+        except (ValueError, OSError):
+            pass
+    return {}
+
+
+def _reader_enabled(root):
+    return bool((root / ".youtube-reader-token").is_file() or
+                os.getenv("YOUTUBE_DATA_API_KEY") or os.getenv("YOUTUBE_API_KEY"))
 
 
 def discover(root, logger, *, refresh=False):
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "original-scan.json"
-    if not refresh and cache.is_file() and 0 <= time.time() - cache.stat().st_mtime < 6*3600:
-        try:
-            previous = json.loads(cache.read_text(encoding="utf-8"))
-            if isinstance(previous.get("eligible"), list) and (
-                    not previous["unavailable"] or time.time() - cache.stat().st_mtime < 1200):
-                return previous
-        except (ValueError, KeyError, AttributeError):
-            pass
+    previous = _cached(cache)
     now = datetime.now(timezone.utc)
-    report = {"checked": now.isoformat(), "creator_counts": {}, "eligible": [], "unavailable": []}
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = {ch: pool.submit(_feed, ch, now) for ch in CREATORS}
-        futures["peertube"] = pool.submit(_peer_search, now)
-        futures["archive"] = pool.submit(_archive_search, now)
-        for name, future in futures.items():
+    available = _reader_enabled(root)
+    if not refresh and previous and previous.get("reader") == available:
+        ttl = 1200 if previous.get("unavailable") else 21600
+        if 0 <= now.timestamp() - cache.stat().st_mtime < ttl:
+            return previous
+    report = {"version": 2, "reader": available, "checked": now.isoformat(), "creator_counts": {},
+              "eligible": [], "unavailable": [], "channels": {}, "cached": {}, "errors": {}}
+
+    def problem(name, exc):
+        status = re.search(r"response (\d{3})", str(exc))
+        reason = "HTTP " + status[1] if status else type(exc).__name__
+        logger.warning("Source check unavailable for %s (%s)", CREATORS.get(name, name), reason)
+        report["errors"][name] = reason
+        report["unavailable"].append(name)
+        # Preserve previous successful counts for diagnostics. Stale results never authorize publication.
+        last = previous.get("channels", {}).get(name) or previous.get("cached", {}).get(name)
+        if last and now.timestamp() - last.get("timestamp", 0) < 7*86400:
+            report["cached"][name] = last
+
+    def add(ch, posts, via):
+        report["channels"][ch] = {"timestamp": now.timestamp(), "name": CREATORS[ch],
+                                  "count": len(posts), "via": via}
+        report["creator_counts"][CREATORS[ch]] = len(posts)
+        _append_candidates(report, posts)
+
+    session = None
+    if available:
+        try:
+            session = youtube_reader.connect(root)
+            for ch, rows in youtube_reader.channel_posts(session, CREATORS, now, logger).items():
+                add(ch, rows, "data_api")
+        except Exception as exc:
+            problem("youtube_reader", exc)
+    # Keep the open indexes independent, even during a complete YouTube outage.
+    with ThreadPoolExecutor(max_workers=2) as indexes, ThreadPoolExecutor(max_workers=3) as feeds:
+        peers = indexes.submit(_peer_search, now)
+        archive = indexes.submit(_archive_search, now)
+        futures = {ch: feeds.submit(_feed, ch, now) for ch in CREATORS if ch not in report["channels"]}
+        try:
+            report["peertube"], leads = peers.result()
+            report["eligible"].extend(leads)
+        except Exception as exc:
+            problem("peertube", exc)
+        try:
+            report["archive"] = archive.result()
+        except Exception as exc:
+            problem("archive", exc)
+        if session is not None:
             try:
-                result = future.result()
-                if name == "archive":
-                    report[name] = result
-                elif name == "peertube":
-                    report[name], candidates = result
-                    report["eligible"].extend(candidates)
-                else:
-                    report["creator_counts"][CREATORS[name]] = len(result)
-                    for row in result:
-                        try:
-                            candidate = _linked(row)
-                        except ValueError:
-                            continue
-                        if candidate:
-                            report["eligible"].append(candidate)
+                hits = youtube_reader.open_comedy(session, now)
+                lookups = report.get("archive", {}).pop("lookups", [])
+                hits.extend(youtube_reader.video_details(session, lookups, now))
+                report["open_search"] = {"popular_posts": len({r["video_id"] for r in hits}),
+                                         "archive_references": len(lookups)}
+                _append_candidates(report, hits, public=True)
             except Exception as exc:
-                status = re.search(r"response (\d{3})", str(exc))
-                reason = "HTTP " + status[1] if status else type(exc).__name__
-                logger.warning("Source check unavailable for %s (%s)", CREATORS.get(name, name), reason)
-                report["unavailable"].append(name)
+                problem("open_search", exc)
+            finally:
+                session.close()
+        retry = []
+        for ch, task in futures.items():
+            try:
+                add(ch, task.result(), "atom")
+            except Exception as exc:
+                if "response 503" in str(exc):
+                    retry.append(ch)
+                else:
+                    problem(ch, exc)
+        if retry:
+            logger.info("Waiting before retrying %d unavailable public feeds", len(retry))
+            time.sleep(31)
+            tasks = {ch: feeds.submit(_feed, ch, now) for ch in retry}
+            for ch, task in tasks.items():
+                try:
+                    add(ch, task.result(), "atom_retry")
+                except Exception as exc:
+                    problem(ch, exc)
     report["eligible"].sort(key=lambda v: v["views"], reverse=True)
     save(cache, report)
     return report
